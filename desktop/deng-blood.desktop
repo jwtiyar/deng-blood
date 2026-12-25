@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Deng (Blood)
+Comment=Native Sorani Kurdish dictation (Blood + wgpu)
+Exec=deng-blood
+Icon=deng
+StartupWMClass=deng-blood
+Terminal=false
+Categories=Utility;
+Keywords=audio;speech;sorani;kurdish;asr;dictation;

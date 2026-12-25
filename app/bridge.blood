@@ -1,0 +1,133 @@
+/// C FFI bindings to native/deng_native.c and testable Blood services for Audio and ASR.
+namespace deng_blood
+
+pub const MAX_SAMPLES: u64 = 480000u64
+pub const MIN_SAMPLES: u64 = 4800u64
+
+pub const ASR_STOPPED: i32 = 0
+pub const ASR_LOADING: i32 = 1
+pub const ASR_READY: i32 = 2
+pub const ASR_TRANSCRIBING: i32 = 3
+pub const ASR_RESULT_READY: i32 = 4
+pub const ASR_ERROR: i32 = 5
+
+extern service NativeC {
+    fn deng_audio_init() -> i32 = "deng_audio_init"
+    fn deng_audio_shutdown() = "deng_audio_shutdown"
+    fn deng_audio_start_record() -> i32 = "deng_audio_start_record"
+    fn deng_audio_stop_record() -> i64 = "deng_audio_stop_record"
+    fn deng_audio_level() -> f32 = "deng_audio_level"
+    fn deng_audio_elapsed_ms() -> u64 = "deng_audio_elapsed_ms"
+    fn deng_audio_sample_count() -> u64 = "deng_audio_sample_count"
+    fn deng_audio_copy_samples(mut dst: [f32]) -> u64 = "deng_audio_copy_samples"
+    fn deng_audio_play_last() -> i32 = "deng_audio_play_last"
+    fn deng_audio_is_playing() -> i32 = "deng_audio_is_playing"
+    fn deng_audio_stop_play() = "deng_audio_stop_play"
+
+    fn deng_asr_start(py: [u8], worker: [u8], model: [u8], tok: [u8]) -> i32 = "deng_asr_start"
+    fn deng_asr_status() -> i32 = "deng_asr_status"
+    fn deng_asr_transcribe_last(hotwords: i32) -> i32 = "deng_asr_transcribe_last"
+    fn deng_asr_take_result(mut out: [u8]) -> i64 = "deng_asr_take_result"
+    fn deng_asr_last_cpu_ms() -> u64 = "deng_asr_last_cpu_ms"
+    fn deng_asr_copy_model(mut out: [u8]) -> u64 = "deng_asr_copy_model"
+    fn deng_asr_copy_error(mut out: [u8]) -> u64 = "deng_asr_copy_error"
+    fn deng_asr_close() = "deng_asr_close"
+}
+
+pub enum BridgeError {
+    Failed { detail: str }
+}
+
+pub service AudioIO {
+    fn init() -> i32
+    fn start_record() -> i32
+    fn stop_record() -> i64
+    fn level() -> f32
+    fn elapsed_ms() -> u64
+    fn copy_samples() -> Vec<f32>
+    fn play_last() -> i32
+    fn stop_play()
+    fn shutdown()
+}
+
+pub service Asr {
+    fn start(py_bin: str, worker_py: str, model_dir: str, tokenizer: str) -> i32
+    fn status() -> i32
+    fn transcribe_last(hotwords: bool) -> i32
+    fn take_result() -> Option<str>
+    fn last_cpu_ms() -> u64
+    fn model_name() -> str
+    fn last_error() -> str
+    fn close()
+}
+
+priv fn bytes_to_str_lossy(raw: [u8], n: u64) -> str {
+    let slice: [u8] = raw[0..n]
+    std.text.from_utf8_slice(slice) catch { std.Malformed { .. } => "[invalid utf-8]" }
+}
+
+pub layer LiveAudio: AudioIO needs { NativeC } {
+    fn init() -> i32 { NativeC.deng_audio_init() }
+    fn start_record() -> i32 { NativeC.deng_audio_start_record() }
+    fn stop_record() -> i64 { NativeC.deng_audio_stop_record() }
+    fn level() -> f32 { NativeC.deng_audio_level() }
+    fn elapsed_ms() -> u64 { NativeC.deng_audio_elapsed_ms() }
+    fn copy_samples() -> Vec<f32> {
+        let count = NativeC.deng_audio_sample_count()
+        if count == 0 { return [] }
+        let clamped = if count > MAX_SAMPLES { MAX_SAMPLES } else { count }
+        let out: Vec<f32> = []
+        for _ in 0..clamped { out.push(0.0) }
+        let got = NativeC.deng_audio_copy_samples(mut out.items.slice_mut(0, clamped))
+        out.truncate(got)
+        move out
+    }
+    fn play_last() -> i32 { NativeC.deng_audio_play_last() }
+    fn stop_play() { NativeC.deng_audio_stop_play() }
+    fn shutdown() { NativeC.deng_audio_shutdown() }
+}
+
+pub layer LiveAsr: Asr needs { NativeC } {
+    fn start(py_bin: str, worker_py: str, model_dir: str, tokenizer: str) -> i32 {
+        NativeC.deng_asr_start(
+            std.bytes.of_str(py_bin).view_of(),
+            std.bytes.of_str(worker_py).view_of(),
+            std.bytes.of_str(model_dir).view_of(),
+            std.bytes.of_str(tokenizer).view_of(),
+        )
+    }
+    fn status() -> i32 { NativeC.deng_asr_status() }
+    fn transcribe_last(hotwords: bool) -> i32 {
+        NativeC.deng_asr_transcribe_last(if hotwords { 1 } else { 0 })
+    }
+    fn take_result() -> Option<str> {
+        let raw: buf<u8> = std.buf.filled<u8>(16384u64, 0u8)
+        let got = {
+            let dst: [u8] = std.buf.slice_u8_mut(mut raw, 0u64, 16384u64)
+            NativeC.deng_asr_take_result(mut dst)
+        }
+        if got < 0 { return .None }
+        let view_bytes: [u8] = std.buf.slice_u8(raw, 0u64, got.to_u64())
+        .Some(bytes_to_str_lossy(view_bytes, got.to_u64()))
+    }
+    fn last_cpu_ms() -> u64 { NativeC.deng_asr_last_cpu_ms() }
+    fn model_name() -> str {
+        let raw: buf<u8> = std.buf.filled<u8>(256u64, 0u8)
+        let got = {
+            let dst: [u8] = std.buf.slice_u8_mut(mut raw, 0u64, 256u64)
+            NativeC.deng_asr_copy_model(mut dst)
+        }
+        let view_bytes: [u8] = std.buf.slice_u8(raw, 0u64, got)
+        bytes_to_str_lossy(view_bytes, got)
+    }
+    fn last_error() -> str {
+        let raw: buf<u8> = std.buf.filled<u8>(1024u64, 0u8)
+        let got = {
+            let dst: [u8] = std.buf.slice_u8_mut(mut raw, 0u64, 1024u64)
+            NativeC.deng_asr_copy_error(mut dst)
+        }
+        let view_bytes: [u8] = std.buf.slice_u8(raw, 0u64, got)
+        bytes_to_str_lossy(view_bytes, got)
+    }
+    fn close() { NativeC.deng_asr_close() }
+}

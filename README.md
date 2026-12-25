@@ -1,0 +1,116 @@
+# deng-blood
+
+`deng-blood` is a Linux desktop dictation app for Sorani Kurdish (`ckb`) written in Blood `0.0.22`. It uses Blood's GPU-accelerated `pkg/ui` (wgpu on Vulkan, Wayland or X11, HarfBuzz, and FreeType) and PortAudio, with an offline `faster-whisper` JSONL worker.
+
+This is a standalone sibling project. The Qt 6 app at `../deng` is unchanged.
+
+## Architecture
+
+- `app/main.blood` handles CLI flags, checkpoint, Python, and data-directory resolution, headless PNG rendering, offline `--smoke-test`, and the desktop event loop.
+- `app/ui.blood` builds the dark Take Sheet UI (`#141210`, `#1e1b16`, `#e5484d`, `#e8b04a`, `#9db88a`), the 64-bar waveform canvas with a 61% playhead, side-by-side right-aligned Sorani review panes (`Noto Naskh Arabic` via HarfBuzz), the word diff strip, the command palette (`Ctrl+K`), and the clear confirmation overlay.
+- `app/state.blood` holds the `DengState` state machine, action handlers, and fake services for headless tests.
+- `app/text.blood` runs inference-only Sorani Kurdish Unicode normalization and developer-term cleanup.
+- `app/diff.blood` computes the word-level LCS diff and formats clock and take labels.
+- `app/models.blood` finds the newest valid `ct2-ckb*` checkpoint in `kurdish-asr` and skips broken directories and symlinks.
+- `app/samples.blood` exports WAV files (`pkg/audio`) and four-column `metadata.tsv` rows.
+- `app/bridge.blood` and `app/native/deng_native.c` provide the POSIX C23 FFI bridge for PortAudio 16 kHz mono capture and playback and the persistent stdio JSONL worker pipe.
+- `worker/asr_worker.py` runs offline `faster-whisper` with CTranslate2 (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `language="fa"`, `beam_size=5`, `vad_filter=True`).
+
+## Prerequisites on Linux
+
+- Blood `0.0.22` at `~/.blood/bin/blood` and Clang 16 or newer (tested with `23.1.5`).
+- `wgpu-native` `v29.0.1.1` installed in `/usr/local/include/webgpu/` and `/usr/local/lib/libwgpu_native.so`.
+- System libraries `wayland-client`, `xkbcommon`, `xcb`, `xcb-randr`, `harfbuzz`, `fontconfig`, `freetype2`, and `portaudio`.
+- Fonts `Geist`, `Geist Mono`, and `Noto Naskh Arabic` installed via fontconfig.
+- Offline Python with `faster-whisper`, discovered in order from `DENG_PYTHON`, `../deng/.venv/bin/python`, `../kurdish-asr/.venv/bin/python`, or `/usr/bin/python3`.
+- A Sorani CTranslate2 checkpoint under `../kurdish-asr/ct2-ckb*`, or an explicit `--asr-root`, `--model-dir`, or `DENG_ASR_ROOT`.
+
+## Commands
+
+```bash
+export PATH="$HOME/.blood/bin:$PATH"
+
+# Lock workspace dependencies on first setup
+blood pkg lock
+
+# Run unit and headless UI tests
+blood test app/
+
+# Check types, ownership, and lint rules
+blood check app/
+blood lint app/
+
+# Build the native binary (~1.6 MB)
+blood build deng_blood.main -o deng-blood
+
+# Package the Linux AppImage with an external model
+./scripts/build-appimage.sh
+# Or bundle a checkpoint inside the AppImage:
+# ./scripts/build-appimage.sh --with-model /path/to/ct2-ckb
+
+# Launch the desktop app
+./scripts/run.sh
+
+# Run the offline ASR worker smoke test
+./deng-blood --smoke-test --asr-root /home/jwty/My-projects-Vibe/kurdish-asr
+
+# Render headless GPU screenshots for idle or review state
+./deng-blood --headless-render /tmp/deng-blood-idle.png --demo-state idle
+./deng-blood --headless-render /tmp/deng-blood-review.png --demo-state review
+```
+
+## AppImage packaging
+
+`scripts/build-appimage.sh` builds `dist/deng-blood-linux-x64.AppImage` with these contents:
+
+- `usr/bin/deng-blood` (the Blood binary)
+- `usr/lib/libwgpu_native.so` and `usr/lib/libportaudio.so.2`
+- `usr/share/fonts/deng-blood/*.ttf` (bundled `Geist`, `Geist Mono`, and `Noto Naskh Arabic`)
+- `assets/whisper-multilingual-tokenizer.json`
+- `worker/asr-worker/` (headless PyInstaller `faster-whisper`, `ctranslate2`, and `onnxruntime` worker with no Qt or GUI libraries)
+- `desktop/deng.png` and `desktop/deng-blood.desktop`
+
+By default the AppImage loads the `ct2-ckb*` model externally. Pass `--with-model <checkpoint_dir>` to bundle a checkpoint inside `models/`. At startup, `deng-blood` resolves the ASR root in this order:
+
+1. `--asr-root <path>` CLI flag, or `--model-dir <checkpoint_dir>` directly.
+2. `DENG_ASR_ROOT` environment variable.
+3. `$XDG_DATA_HOME/deng/models` if it contains a valid `ct2-ckb*` checkpoint.
+4. `~/.local/share/deng/models` if it contains a valid `ct2-ckb*` checkpoint.
+5. `<app_root>/models` if bundled with `--with-model`.
+6. `../kurdish-asr` or `/home/jwty/My-projects-Vibe/kurdish-asr`.
+
+An AppImage built on a host with a newer `glibc`, such as Arch Linux, requires that `glibc` version or newer on target systems. For wider Ubuntu, Debian, or Fedora compatibility, build the AppImage on an older base image such as `ubuntu-22.04`.
+
+## CLI flags
+
+| Flag | Description |
+|---|---|
+| `--asr-root <path>` | Directory containing `ct2-ckb*` checkpoints |
+| `--model-dir <path>` | Explicit CTranslate2 checkpoint directory |
+| `--data-dir <path>` | Sample export directory (default `$XDG_DATA_HOME/deng/my_data`) |
+| `--headless-render <png>` | Render one offscreen GPU frame to a PNG and exit |
+| `--demo-state idle\|review` | State used with `--headless-render` |
+| `--smoke-test` | Start the offline ASR worker, verify `ASR_READY`, and exit |
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+Shift+Space` | Start or stop recording |
+| `Ctrl+Shift+P` | Replay last clip |
+| `Ctrl+Shift+C` | Copy corrected text |
+| `Ctrl+S` | Save sample (`clips/NNNN.wav` and `metadata.tsv`) |
+| `Ctrl+Shift+L` | Clear current take with confirmation |
+| `Ctrl+Shift+H` | Toggle English dev hotwords |
+| `Ctrl+K` | Open command palette |
+| `Esc` | Close palette or cancel clear |
+
+## Temporary workaround in `vendor/ui*`
+
+Blood `0.0.22` external C builds pass `-fno-gnu-inline-asm`, which rejects `UI_LINUX_DEP_LIB`'s `__asm__(".section .deplibs,...")` in `pkg/ui/linux/ui_linux.h` (upstream [`anomalyco/blood#229`](https://github.com/anomalyco/blood/issues/229)).
+
+Until a fixed Blood release ships, `vendor/ui` patches `UI_LINUX_DEP_LIB` under Clang to use `_Pragma("comment(lib, name)")`. The five `ui.*` subpackages (`ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`) are vendored alongside it as workspace members to avoid Blood's `ui.*` namespace collision rule.
+
+## License
+
+Code authored in this repository is licensed under [MIT](LICENSE), copyright 2026 Jutyar Ali Nariman. Vendored packages under `vendor/` and bundled fonts keep their upstream licenses.

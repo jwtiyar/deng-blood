@@ -1,0 +1,123 @@
+/// Read-only discovery of valid CTranslate2 checkpoints produced by kurdish-asr.
+namespace deng_blood
+
+pub struct Checkpoint {
+    pub path: str
+    pub name: str
+    pub modified_ns: i64
+}
+
+pub enum ModelError {
+    NotFound { detail: str }
+    Invalid { detail: str }
+}
+
+priv fn check_regular_file(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => { return .None } }
+    if !(st.kind is .File) { return .None }
+    .Some(st.modified.ns)
+}
+
+priv fn inspect_checkpoint(dir_path: str, name: str) -> Option<Checkpoint> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(dir_path) catch { std.sys.IoError { .. } => { return .None } }
+    if !(st.kind is .Dir) { return .None }
+    let cfg = std.path.join(dir_path, "config.json")
+    let model = std.path.join(dir_path, "model.bin")
+    let vocab = std.path.join(dir_path, "vocabulary.json")
+    if check_regular_file(cfg).is_none() { return .None }
+    if check_regular_file(vocab).is_none() { return .None }
+    let .Some(mtime) = check_regular_file(model) else { return .None }
+    .Some(Checkpoint { path: dir_path.clone(), name: name.clone(), modified_ns: mtime })
+}
+
+pub fn find_latest_checkpoint(asr_root: str) -> Checkpoint needs { std.sys.Fs } fails { ModelError } {
+    let entries = std.sys.Fs.list(asr_root) catch { std.sys.IoError { .. } => {
+        fail ModelError.NotFound { detail: "ASR root is unavailable: ${asr_root}" }
+    } }
+    let best: Option<Checkpoint> = .None
+    for entry in entries {
+        if !entry.name.starts_with("ct2-ckb") { continue }
+        if !(entry.kind is .Dir) { continue }
+        let candidate_path = std.path.join(asr_root, entry.name)
+        if inspect_checkpoint(candidate_path, entry.name) is .Some(ckpt) {
+            let take = match best {
+                .None => true
+                .Some(prev) => ckpt.modified_ns > prev.modified_ns || (ckpt.modified_ns == prev.modified_ns && ckpt.name > prev.name)
+            }
+            if take { best = .Some(move ckpt) }
+        }
+    }
+    match move best {
+        .Some(ckpt) => move ckpt
+        .None => fail ModelError.NotFound { detail: "No valid ct2-ckb* checkpoint in ${asr_root}" }
+    }
+}
+
+pub fn resolve_checkpoint(explicit: Option<str>, asr_root: str) -> Checkpoint needs { std.sys.Fs } fails { ModelError } {
+    match explicit {
+        .None => find_latest_checkpoint(asr_root)?
+        .Some(p) => {
+            let parts = p.split("/")
+            let leaf = if parts.is_empty() { p.clone() } else { parts[parts.len() - 1].clone() }
+            match inspect_checkpoint(p, leaf) {
+                .Some(ckpt) => move ckpt
+                .None => fail ModelError.Invalid { detail: "Invalid CTranslate2 checkpoint: ${p}" }
+            }
+        }
+    }
+}
+
+test "selects newest valid checkpoint and skips broken or non-matching dirs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-models-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        let old_dir = std.path.join(root, "ct2-ckb-epoch2")
+        let new_dir = std.path.join(root, "ct2-ckb")
+        let broken_dir = std.path.join(root, "ct2-ckb-broken")
+        let other_dir = std.path.join(root, "unrelated")
+        std.sys.Fs.make_dir_all(old_dir)?
+        std.sys.Fs.make_dir_all(new_dir)?
+        std.sys.Fs.make_dir_all(broken_dir)?
+        std.sys.Fs.make_dir_all(other_dir)?
+
+        std.sys.write_text(std.path.join(old_dir, "config.json"), "{}")?
+        std.sys.write_text(std.path.join(old_dir, "vocabulary.json"), "[]")?
+        std.sys.write_text(std.path.join(old_dir, "model.bin"), "old")?
+
+        std.sys.write_text(std.path.join(broken_dir, "config.json"), "{}")?
+        std.sys.write_text(std.path.join(broken_dir, "vocabulary.json"), "[]")?
+
+        std.time.sleep(std.time.millis(25))
+        std.sys.write_text(std.path.join(new_dir, "config.json"), "{}")?
+        std.sys.write_text(std.path.join(new_dir, "vocabulary.json"), "[]")?
+        std.sys.write_text(std.path.join(new_dir, "model.bin"), "new")?
+
+        let chosen = find_latest_checkpoint(root) catch { _ => { assert false; return } }
+        assert chosen.name == "ct2-ckb"
+    }
+}
+
+test "ignores symlinked checkpoint directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-link-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let outside = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text(std.path.join(outside, "config.json"), "{}")?
+        std.sys.write_text(std.path.join(outside, "vocabulary.json"), "[]")?
+        std.sys.write_text(std.path.join(outside, "model.bin"), "x")?
+        std.sys.Fs.symlink(outside, std.path.join(root, "ct2-ckb-link"))?
+
+        let valid = std.path.join(root, "ct2-ckb")
+        std.sys.Fs.make_dir_all(valid)?
+        std.sys.write_text(std.path.join(valid, "config.json"), "{}")?
+        std.sys.write_text(std.path.join(valid, "vocabulary.json"), "[]")?
+        std.sys.write_text(std.path.join(valid, "model.bin"), "ok")?
+
+        let chosen = find_latest_checkpoint(root) catch { _ => { assert false; return } }
+        assert chosen.name == "ct2-ckb"
+    }
+}

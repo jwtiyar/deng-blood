@@ -1,0 +1,352 @@
+/// Pure Blood state machine and UI messages for deng-blood.
+namespace deng_blood
+
+@derive(Copy, Eq)
+pub enum AppPhase {
+    Loading
+    Idle
+    Recording
+    Transcribing
+    Review
+    Error
+}
+
+@derive(Eq)
+pub enum Msg {
+    RecordToggle
+    Replay
+    Copy
+    SaveSample
+    RequestClear
+    ConfirmClear
+    CancelClear
+    ToggleHotwords
+    OpenPalette
+    ClosePalette
+    PaletteQuery { text: str }
+    PaletteRun { action: str }
+    EditText { text: str }
+    PollTick
+    Quit
+}
+
+pub struct DengState {
+    pub phase: AppPhase = .Loading
+    pub model_name: str = ""
+    pub data_dir: str = ""
+    pub take_id: u64 = 0
+    pub elapsed_s: f64 = 0.0
+    pub duration_s: f64 = 0.0
+    pub cpu_s: f64 = 0.0
+    pub has_cpu: bool = false
+    pub level: f32 = 0.0
+    pub hotwords: bool = false
+    pub raw_text: str = ""
+    pub corrected_text: str = ""
+    pub saved: bool = false
+    pub saved_path: str = ""
+    pub notice: str = "Loading model…"
+    pub error: str = ""
+    pub palette_open: bool = false
+    pub palette_query: str = ""
+    pub clear_open: bool = false
+    pub pending_copy: str = ""
+    pub copy_seq: u64 = 0
+    pub anim_phase: f32 = 0.0
+    pub quit_requested: bool = false
+}
+
+pub fn phase_slug(p: AppPhase) -> str {
+    match p {
+        .Loading => "LOADING"
+        .Idle => "IDLE"
+        .Recording => "RECORDING"
+        .Transcribing => "TRANSCRIBING"
+        .Review => "REVIEW"
+        .Error => "ERROR"
+    }
+}
+
+pub fn phase_tape_label(p: AppPhase) -> str {
+    match p {
+        .Loading => "LOADING MODEL"
+        .Idle => "IDLE / READY"
+        .Recording => "RECORDING / LIVE"
+        .Transcribing => "TRANSCRIBING / CPU"
+        .Review => "REVIEW / RAW + CORRECTION"
+        .Error => "ERROR / CHECK NOTICE"
+    }
+}
+
+pub fn can_record(s: DengState) -> bool {
+    !(s.phase is .Loading) && !(s.phase is .Transcribing)
+}
+
+pub fn can_replay(s: DengState) -> bool {
+    (s.phase is .Review) && !s.saved
+}
+
+pub fn can_copy(s: DengState) -> bool {
+    !(s.phase is .Loading) && !(s.phase is .Transcribing) && !s.corrected_text.trim().is_empty()
+}
+
+pub fn can_save(s: DengState) -> bool {
+    (s.phase is .Review) && !s.saved && !s.corrected_text.trim().is_empty() && !s.raw_text.trim().is_empty()
+}
+
+pub fn can_clear(s: DengState) -> bool {
+    !(s.phase is .Loading) && !(s.phase is .Transcribing) && !(s.phase is .Recording) && ((s.phase is .Review) || (s.phase is .Error) || !s.corrected_text.is_empty())
+}
+
+pub fn is_edited(s: DengState) -> bool {
+    (s.phase is .Review) && s.corrected_text != s.raw_text
+}
+
+pub fn apply_action(
+    mut s: DengState,
+    move msg: Msg,
+) needs { AudioIO, Asr, std.sys.Fs } {
+    match move msg {
+        .RecordToggle => {
+            if !can_record(s) { return }
+            if s.phase is .Recording {
+                let count = AudioIO.stop_record()
+                s.level = 0.0
+                if count < MIN_SAMPLES.to_i64() {
+                    s.phase = .Idle
+                    s.notice = "Too short — record at least 0.3 seconds."
+                    s.error = ""
+                    return
+                }
+                if count > MAX_SAMPLES.to_i64() {
+                    s.phase = .Idle
+                    s.notice = "Recording exceeded 30 seconds. Try a shorter phrase."
+                    s.error = ""
+                    return
+                }
+                s.duration_s = count.to_f64() / SAMPLE_RATE.to_f64()
+                s.elapsed_s = s.duration_s
+                let rc = Asr.transcribe_last(s.hotwords)
+                if rc != 0 {
+                    s.phase = .Error
+                    s.error = "ASR worker was not ready. Try again."
+                    s.notice = "Transcription failed"
+                    return
+                }
+                s.phase = .Transcribing
+                s.notice = "Transcribing…"
+                s.error = ""
+            } else {
+                s.raw_text = ""
+                s.corrected_text = ""
+                s.saved = false
+                s.saved_path = ""
+                s.has_cpu = false
+                s.elapsed_s = 0.0
+                s.duration_s = 0.0
+                s.level = 0.0
+                s.error = ""
+                let rc = AudioIO.start_record()
+                if rc != 0 {
+                    s.phase = .Error
+                    s.error = "Microphone error. Check your input and try again."
+                    s.notice = "Microphone unavailable"
+                    return
+                }
+                s.phase = .Recording
+                s.notice = "Listening…"
+            }
+        }
+        .Replay => {
+            if !can_replay(s) { return }
+            let rc = AudioIO.play_last()
+            if rc != 0 {
+                s.error = "Playback error. Check your audio output."
+            } else {
+                s.notice = "Playing last clip…"
+                s.error = ""
+            }
+        }
+        .Copy => {
+            if !can_copy(s) { return }
+            s.pending_copy = s.corrected_text.clone()
+            s.copy_seq += 1
+            s.notice = "Corrected text copied"
+            s.error = ""
+        }
+        .SaveSample => {
+            if !can_save(s) { return }
+            let samples = AudioIO.copy_samples()
+            let res = save_sample(s.data_dir, samples.view_of(), s.corrected_text, s.raw_text) catch { SampleError.Failed { detail } => {
+                s.error = detail
+                return
+            } }
+            s.saved = true
+            s.saved_path = res.relative_path
+            s.notice = "Saved ${res.filename} · ${res.total} total"
+            s.error = ""
+        }
+        .RequestClear => {
+            if can_clear(s) { s.clear_open = true }
+        }
+        .ConfirmClear => {
+            s.clear_open = false
+            s.phase = .Idle
+            s.raw_text = ""
+            s.corrected_text = ""
+            s.saved = false
+            s.saved_path = ""
+            s.has_cpu = false
+            s.duration_s = 0.0
+            s.elapsed_s = 0.0
+            s.notice = "Ready"
+            s.error = ""
+        }
+        .CancelClear => {
+            s.clear_open = false
+        }
+        .ToggleHotwords => {
+            if (s.phase is .Loading) || (s.phase is .Recording) || (s.phase is .Transcribing) { return }
+            s.hotwords = !s.hotwords
+            s.notice = if s.hotwords { "English dev hotwords enabled" } else { "Pure Sorani mode" }
+        }
+        .OpenPalette => {
+            s.palette_open = true
+            s.palette_query = ""
+        }
+        .ClosePalette => {
+            s.palette_open = false
+            s.palette_query = ""
+        }
+        .PaletteQuery { text } => {
+            s.palette_query = move text
+        }
+        .PaletteRun { action } => {
+            s.palette_open = false
+            s.palette_query = ""
+            if action == "record" { apply_action(mut s, .RecordToggle) }
+            else if action == "replay" { apply_action(mut s, .Replay) }
+            else if action == "copy" { apply_action(mut s, .Copy) }
+            else if action == "save" { apply_action(mut s, .SaveSample) }
+            else if action == "hotwords" { apply_action(mut s, .ToggleHotwords) }
+            else if action == "clear" { apply_action(mut s, .RequestClear) }
+        }
+        .EditText { text } => {
+            if s.phase is .Review {
+                s.corrected_text = move text
+                s.error = ""
+            }
+        }
+        .PollTick => {
+            s.anim_phase += 0.14
+            if s.phase is .Loading {
+                let st = Asr.status()
+                if st == ASR_READY {
+                    let loaded = Asr.model_name()
+                    if !loaded.is_empty() { s.model_name = move loaded }
+                    s.phase = .Idle
+                    s.notice = "Ready"
+                    s.error = ""
+                } else if st == ASR_ERROR {
+                    s.phase = .Error
+                    s.error = Asr.last_error()
+                    s.notice = "Model unavailable"
+                }
+            } else if s.phase is .Recording {
+                s.level = AudioIO.level()
+                s.elapsed_s = AudioIO.elapsed_ms().to_f64() / 1000.0
+            } else if s.phase is .Transcribing {
+                let st = Asr.status()
+                if st == ASR_RESULT_READY {
+                    let .Some(raw_whisper) = Asr.take_result() else { return }
+                    let cleaned = clean_transcript(raw_whisper)
+                    s.cpu_s = Asr.last_cpu_ms().to_f64() / 1000.0
+                    s.has_cpu = true
+                    if cleaned.is_empty() {
+                        s.phase = .Idle
+                        s.notice = "No speech detected. Try again."
+                        return
+                    }
+                    s.take_id += 1
+                    s.raw_text = cleaned.clone()
+                    s.corrected_text = cleaned.clone()
+                    s.pending_copy = cleaned
+                    s.copy_seq += 1
+                    s.phase = .Review
+                    s.notice = "Copied to clipboard"
+                    s.error = ""
+                } else if st == ASR_ERROR {
+                    s.phase = .Error
+                    s.error = Asr.last_error()
+                    s.notice = "Transcription failed"
+                }
+            }
+        }
+        .Quit => {
+            s.quit_requested = true
+        }
+    }
+}
+
+priv layer FakeAudio: AudioIO {
+    fn init() -> i32 { 0 }
+    fn start_record() -> i32 { 0 }
+    fn stop_record() -> i64 { 32000 }
+    fn level() -> f32 { 0.5 }
+    fn elapsed_ms() -> u64 { 2000u64 }
+    fn copy_samples() -> Vec<f32> {
+        let v: Vec<f32> = []
+        for _ in 0..1600u64 { v.push(0.1) }
+        move v
+    }
+    fn play_last() -> i32 { 0 }
+    fn stop_play() {}
+    fn shutdown() {}
+}
+
+priv layer FakeAsr: Asr {
+    fn start(_py: str, _w: str, _m: str, _t: str) -> i32 { 0 }
+    fn status() -> i32 { ASR_RESULT_READY }
+    fn transcribe_last(_hw: bool) -> i32 { 0 }
+    fn take_result() -> Option<str> { .Some("ئەی پی ئای و کۆمیت بکە") }
+    fn last_cpu_ms() -> u64 { 350u64 }
+    fn model_name() -> str { "ct2-ckb-fake" }
+    fn last_error() -> str { "" }
+    fn close() {}
+}
+
+test "state machine records, transcribes with Sorani cleanup, edits, saves, and clears" {
+    provide { FakeAudio, FakeAsr, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-state-")?
+        defer tmp.close_quiet()
+
+        let s = DengState { phase: .Idle, model_name: "ct2-ckb", data_dir: tmp.path(), notice: "Ready" }
+        apply_action(mut s, .RecordToggle)
+        assert s.phase is .Recording
+
+        apply_action(mut s, .RecordToggle)
+        assert s.phase is .Transcribing
+
+        apply_action(mut s, .PollTick)
+        assert s.phase is .Review
+        assert s.raw_text == "API و commit بکە"
+        assert s.corrected_text == "API و commit بکە"
+        assert s.take_id == 1 && s.copy_seq == 1
+
+        apply_action(mut s, .EditText { text: "دەباشە بڕۆ" })
+        assert is_edited(s)
+
+        apply_action(mut s, .SaveSample)
+        assert s.saved && s.saved_path == "clips/0001.wav"
+        assert !can_replay(s) && !can_save(s)
+
+        apply_action(mut s, .RequestClear)
+        assert s.clear_open
+        apply_action(mut s, .CancelClear)
+        assert !s.clear_open && (s.phase is .Review)
+
+        apply_action(mut s, .RequestClear)
+        apply_action(mut s, .ConfirmClear)
+        assert (s.phase is .Idle) && s.raw_text.is_empty()
+    }
+}

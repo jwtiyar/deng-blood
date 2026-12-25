@@ -1,0 +1,792 @@
+// Native C23 bridge for deng-blood: PortAudio 16 kHz mono capture/playback
+// and a persistent local stdio pipe to worker/asr_worker.py (zero HTTP).
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <portaudio.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DENG_SAMPLE_RATE 16000
+#define DENG_MAX_SAMPLES (DENG_SAMPLE_RATE * 30)
+
+enum {
+    ASR_STOPPED = 0,
+    ASR_LOADING = 1,
+    ASR_READY = 2,
+    ASR_TRANSCRIBING = 3,
+    ASR_RESULT_READY = 4,
+    ASR_ERROR = 5,
+};
+
+// ---------------- Audio state ----------------
+
+static pthread_mutex_t g_audio_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_pa_inited = false;
+static PaStream *g_rec_stream = NULL;
+static float g_samples[DENG_MAX_SAMPLES];
+static _Atomic uint64_t g_sample_count = 0;
+static _Atomic uint32_t g_level_bits = 0; // float bit-pattern
+static _Atomic uint64_t g_rec_start_ns = 0;
+static _Atomic bool g_recording = false;
+static _Atomic bool g_playing = false;
+static _Atomic bool g_stop_play_req = false;
+static pthread_t g_play_thread;
+static bool g_play_thread_alive = false;
+
+static float *g_play_buf = NULL;
+static uint64_t g_play_len = 0;
+
+static uint64_t now_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void store_level(float v) {
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    atomic_store_explicit(&g_level_bits, bits, memory_order_relaxed);
+}
+
+static int record_cb(
+    const void *input,
+    void *output,
+    unsigned long frames,
+    const PaStreamCallbackTimeInfo *time_info,
+    PaStreamCallbackFlags status_flags,
+    void *user_data
+) {
+    (void)output;
+    (void)time_info;
+    (void)status_flags;
+    (void)user_data;
+
+    if (!input) {
+        store_level(0.0f);
+        return paContinue;
+    }
+
+    const float *in = (const float *)input;
+    uint64_t cur = atomic_load_explicit(&g_sample_count, memory_order_relaxed);
+    double sum_sq = 0.0;
+    for (unsigned long i = 0; i < frames; i++) {
+        float s = in[i];
+        sum_sq += (double)s * (double)s;
+        if (cur < DENG_MAX_SAMPLES) {
+            g_samples[cur++] = s;
+        }
+    }
+    atomic_store_explicit(&g_sample_count, cur, memory_order_release);
+
+    float rms = (float)sqrt(sum_sq / (double)(frames > 0 ? frames : 1));
+    store_level(rms * 8.0f);
+    return cur >= DENG_MAX_SAMPLES ? paComplete : paContinue;
+}
+
+int32_t deng_audio_init(void) {
+    pthread_mutex_lock(&g_audio_mu);
+    if (g_pa_inited) {
+        pthread_mutex_unlock(&g_audio_mu);
+        return 0;
+    }
+    PaError err = Pa_Initialize();
+    if (err == paNoError) {
+        g_pa_inited = true;
+    } else {
+        fprintf(stderr, "deng-blood: Pa_Initialize failed: %s\n", Pa_GetErrorText(err));
+    }
+    pthread_mutex_unlock(&g_audio_mu);
+    return err == paNoError ? 0 : -1;
+}
+
+void deng_audio_stop_play(void) {
+    atomic_store_explicit(&g_stop_play_req, true, memory_order_release);
+    pthread_t th;
+    bool join = false;
+    pthread_mutex_lock(&g_audio_mu);
+    if (g_play_thread_alive) {
+        th = g_play_thread;
+        g_play_thread_alive = false;
+        join = true;
+    }
+    pthread_mutex_unlock(&g_audio_mu);
+    if (join) {
+        pthread_join(th, NULL);
+    }
+    atomic_store_explicit(&g_playing, false, memory_order_release);
+}
+
+void deng_audio_shutdown(void) {
+    deng_audio_stop_play();
+    pthread_mutex_lock(&g_audio_mu);
+    if (g_rec_stream) {
+        Pa_StopStream(g_rec_stream);
+        Pa_CloseStream(g_rec_stream);
+        g_rec_stream = NULL;
+    }
+    atomic_store_explicit(&g_recording, false, memory_order_release);
+    if (g_pa_inited) {
+        Pa_Terminate();
+        g_pa_inited = false;
+    }
+    free(g_play_buf);
+    g_play_buf = NULL;
+    g_play_len = 0;
+    pthread_mutex_unlock(&g_audio_mu);
+}
+
+int32_t deng_audio_start_record(void) {
+    deng_audio_stop_play();
+    if (deng_audio_init() != 0) {
+        return -1;
+    }
+    pthread_mutex_lock(&g_audio_mu);
+    if (g_rec_stream) {
+        pthread_mutex_unlock(&g_audio_mu);
+        return -2;
+    }
+    atomic_store_explicit(&g_sample_count, 0, memory_order_release);
+    store_level(0.0f);
+    atomic_store_explicit(&g_rec_start_ns, now_mono_ns(), memory_order_release);
+
+    PaStream *stream = NULL;
+    PaError err = Pa_OpenDefaultStream(
+        &stream,
+        1,
+        0,
+        paFloat32,
+        (double)DENG_SAMPLE_RATE,
+        paFramesPerBufferUnspecified,
+        record_cb,
+        NULL
+    );
+    if (err != paNoError || !stream) {
+        fprintf(stderr, "deng-blood: Pa_OpenDefaultStream failed: %s\n", Pa_GetErrorText(err));
+        pthread_mutex_unlock(&g_audio_mu);
+        return -3;
+    }
+    err = Pa_StartStream(stream);
+    if (err != paNoError) {
+        fprintf(stderr, "deng-blood: Pa_StartStream failed: %s\n", Pa_GetErrorText(err));
+        Pa_CloseStream(stream);
+        pthread_mutex_unlock(&g_audio_mu);
+        return -4;
+    }
+    g_rec_stream = stream;
+    atomic_store_explicit(&g_recording, true, memory_order_release);
+    pthread_mutex_unlock(&g_audio_mu);
+    return 0;
+}
+
+int64_t deng_audio_stop_record(void) {
+    pthread_mutex_lock(&g_audio_mu);
+    PaStream *stream = g_rec_stream;
+    g_rec_stream = NULL;
+    atomic_store_explicit(&g_recording, false, memory_order_release);
+    store_level(0.0f);
+    pthread_mutex_unlock(&g_audio_mu);
+
+    if (stream) {
+        Pa_StopStream(stream);
+        Pa_CloseStream(stream);
+    }
+    return (int64_t)atomic_load_explicit(&g_sample_count, memory_order_acquire);
+}
+
+float deng_audio_level(void) {
+    uint32_t bits = atomic_load_explicit(&g_level_bits, memory_order_relaxed);
+    float v = 0.0f;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+uint64_t deng_audio_elapsed_ms(void) {
+    if (!atomic_load_explicit(&g_recording, memory_order_acquire)) {
+        uint64_t count = atomic_load_explicit(&g_sample_count, memory_order_acquire);
+        return (count * 1000ULL) / DENG_SAMPLE_RATE;
+    }
+    uint64_t start = atomic_load_explicit(&g_rec_start_ns, memory_order_acquire);
+    uint64_t now = now_mono_ns();
+    if (now <= start) return 0;
+    return (now - start) / 1000000ULL;
+}
+
+uint64_t deng_audio_sample_count(void) {
+    return atomic_load_explicit(&g_sample_count, memory_order_acquire);
+}
+
+uint64_t deng_audio_copy_samples(float *dst, size_t cap) {
+    if (!dst || cap == 0) return 0;
+    uint64_t count = atomic_load_explicit(&g_sample_count, memory_order_acquire);
+    if (count > cap) count = cap;
+    pthread_mutex_lock(&g_audio_mu);
+    memcpy(dst, g_samples, count * sizeof(float));
+    pthread_mutex_unlock(&g_audio_mu);
+    return count;
+}
+
+static void *play_worker(void *arg) {
+    (void)arg;
+    PaStream *stream = NULL;
+    PaError err = Pa_OpenDefaultStream(
+        &stream,
+        0,
+        1,
+        paFloat32,
+        (double)DENG_SAMPLE_RATE,
+        512,
+        NULL,
+        NULL
+    );
+    if (err == paNoError && stream) {
+        if (Pa_StartStream(stream) == paNoError) {
+            uint64_t off = 0;
+            while (off < g_play_len && !atomic_load_explicit(&g_stop_play_req, memory_order_acquire)) {
+                unsigned long chunk = 512;
+                if (off + chunk > g_play_len) {
+                    chunk = (unsigned long)(g_play_len - off);
+                }
+                if (Pa_WriteStream(stream, g_play_buf + off, chunk) != paNoError) {
+                    break;
+                }
+                off += chunk;
+            }
+            Pa_StopStream(stream);
+        }
+        Pa_CloseStream(stream);
+    }
+    atomic_store_explicit(&g_playing, false, memory_order_release);
+    return NULL;
+}
+
+int32_t deng_audio_play_last(void) {
+    deng_audio_stop_play();
+    if (deng_audio_init() != 0) {
+        return -1;
+    }
+    pthread_mutex_lock(&g_audio_mu);
+    uint64_t count = atomic_load_explicit(&g_sample_count, memory_order_acquire);
+    if (count == 0 || atomic_load_explicit(&g_recording, memory_order_acquire)) {
+        pthread_mutex_unlock(&g_audio_mu);
+        return -2;
+    }
+    float *copy = (float *)realloc(g_play_buf, count * sizeof(float));
+    if (!copy) {
+        pthread_mutex_unlock(&g_audio_mu);
+        return -3;
+    }
+    g_play_buf = copy;
+    g_play_len = count;
+    memcpy(g_play_buf, g_samples, count * sizeof(float));
+    atomic_store_explicit(&g_stop_play_req, false, memory_order_release);
+    atomic_store_explicit(&g_playing, true, memory_order_release);
+    if (pthread_create(&g_play_thread, NULL, play_worker, NULL) != 0) {
+        atomic_store_explicit(&g_playing, false, memory_order_release);
+        pthread_mutex_unlock(&g_audio_mu);
+        return -4;
+    }
+    g_play_thread_alive = true;
+    pthread_mutex_unlock(&g_audio_mu);
+    return 0;
+}
+
+int32_t deng_audio_is_playing(void) {
+    return atomic_load_explicit(&g_playing, memory_order_acquire) ? 1 : 0;
+}
+
+// ---------------- Persistent ASR stdio worker ----------------
+
+static pthread_mutex_t g_asr_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int32_t g_asr_state = ASR_STOPPED;
+static pid_t g_asr_pid = -1;
+static int g_asr_stdin = -1;
+static pthread_t g_asr_reader;
+static bool g_asr_reader_alive = false;
+static char g_asr_model[256];
+static char g_asr_result[16384];
+static uint64_t g_asr_result_len = 0;
+static uint64_t g_asr_cpu_ms = 0;
+static char g_asr_error[1024];
+static char g_pending_pcm[512];
+
+static char *dup_slice(const uint8_t *ptr, size_t len) {
+    char *s = (char *)malloc(len + 1);
+    if (!s) return NULL;
+    if (len > 0 && ptr) memcpy(s, ptr, len);
+    s[len] = '\0';
+    return s;
+}
+
+static void append_utf8(char *out, size_t cap, size_t *pos, uint32_t cp) {
+    if (cp < 0x80) {
+        if (*pos + 1 < cap) out[(*pos)++] = (char)cp;
+    } else if (cp < 0x800) {
+        if (*pos + 2 < cap) {
+            out[(*pos)++] = (char)(0xC0 | (cp >> 6));
+            out[(*pos)++] = (char)(0x80 | (cp & 0x3F));
+        }
+    } else if (cp < 0x10000) {
+        if (*pos + 3 < cap) {
+            out[(*pos)++] = (char)(0xE0 | (cp >> 12));
+            out[(*pos)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[(*pos)++] = (char)(0x80 | (cp & 0x3F));
+        }
+    } else if (cp <= 0x10FFFF) {
+        if (*pos + 4 < cap) {
+            out[(*pos)++] = (char)(0xF0 | (cp >> 18));
+            out[(*pos)++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[(*pos)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[(*pos)++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static uint32_t parse_hex4(const char *p) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        int d = hex_val(p[i]);
+        if (d < 0) return 0;
+        v = (v << 4) | (uint32_t)d;
+    }
+    return v;
+}
+
+static bool json_get_string(const char *json, const char *key, char *out, size_t cap, size_t *out_len) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return false;
+    p++;
+
+    size_t pos = 0;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) {
+            p++;
+            switch (*p) {
+                case '"': if (pos + 1 < cap) out[pos++] = '"'; p++; break;
+                case '\\': if (pos + 1 < cap) out[pos++] = '\\'; p++; break;
+                case '/': if (pos + 1 < cap) out[pos++] = '/'; p++; break;
+                case 'b': if (pos + 1 < cap) out[pos++] = '\b'; p++; break;
+                case 'f': if (pos + 1 < cap) out[pos++] = '\f'; p++; break;
+                case 'n': if (pos + 1 < cap) out[pos++] = '\n'; p++; break;
+                case 'r': if (pos + 1 < cap) out[pos++] = '\r'; p++; break;
+                case 't': if (pos + 1 < cap) out[pos++] = '\t'; p++; break;
+                case 'u':
+                    if (p[1] && p[2] && p[3] && p[4]) {
+                        uint32_t cp = parse_hex4(p + 1);
+                        p += 5;
+                        if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u' &&
+                            p[2] && p[3] && p[4] && p[5]) {
+                            uint32_t lo = parse_hex4(p + 2);
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                                p += 6;
+                            }
+                        }
+                        append_utf8(out, cap, &pos, cp);
+                    } else {
+                        p++;
+                    }
+                    break;
+                default:
+                    if (pos + 1 < cap) out[pos++] = *p;
+                    p++;
+                    break;
+            }
+        } else {
+            if (pos + 1 < cap) out[pos++] = *p;
+            p++;
+        }
+    }
+    if (cap > 0) out[pos < cap ? pos : cap - 1] = '\0';
+    if (out_len) *out_len = pos;
+    return true;
+}
+
+static uint64_t json_get_u64(const char *json, const char *key) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != ':') return 0;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    return (uint64_t)strtoull(p, NULL, 10);
+}
+
+static void cleanup_pending_pcm_locked(void) {
+    if (g_pending_pcm[0] != '\0') {
+        unlink(g_pending_pcm);
+        g_pending_pcm[0] = '\0';
+    }
+}
+
+static void *asr_reader_main(void *arg) {
+    int fd = *(int *)arg;
+    free(arg);
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) {
+        close(fd);
+        pthread_mutex_lock(&g_asr_mu);
+        snprintf(g_asr_error, sizeof(g_asr_error), "Failed to read ASR worker pipe.");
+        atomic_store_explicit(&g_asr_state, ASR_ERROR, memory_order_release);
+        pthread_mutex_unlock(&g_asr_mu);
+        return NULL;
+    }
+
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n = 0;
+    while ((n = getline(&line, &cap, fp)) > 0) {
+        (void)n;
+        char ev[64];
+        if (!json_get_string(line, "event", ev, sizeof(ev), NULL)) {
+            continue;
+        }
+        pthread_mutex_lock(&g_asr_mu);
+        if (strcmp(ev, "ready") == 0) {
+            json_get_string(line, "model", g_asr_model, sizeof(g_asr_model), NULL);
+            atomic_store_explicit(&g_asr_state, ASR_READY, memory_order_release);
+        } else if (strcmp(ev, "result") == 0) {
+            size_t tlen = 0;
+            json_get_string(line, "text", g_asr_result, sizeof(g_asr_result), &tlen);
+            g_asr_result_len = (uint64_t)tlen;
+            g_asr_cpu_ms = json_get_u64(line, "cpu_ms");
+            cleanup_pending_pcm_locked();
+            atomic_store_explicit(&g_asr_state, ASR_RESULT_READY, memory_order_release);
+        } else if (strcmp(ev, "error") == 0) {
+            json_get_string(line, "message", g_asr_error, sizeof(g_asr_error), NULL);
+            cleanup_pending_pcm_locked();
+            atomic_store_explicit(&g_asr_state, ASR_ERROR, memory_order_release);
+        }
+        pthread_mutex_unlock(&g_asr_mu);
+    }
+
+    free(line);
+    fclose(fp);
+
+    pthread_mutex_lock(&g_asr_mu);
+    cleanup_pending_pcm_locked();
+    int32_t st = atomic_load_explicit(&g_asr_state, memory_order_acquire);
+    if (st == ASR_LOADING || st == ASR_TRANSCRIBING) {
+        snprintf(g_asr_error, sizeof(g_asr_error), "ASR worker exited unexpectedly.");
+        atomic_store_explicit(&g_asr_state, ASR_ERROR, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_asr_mu);
+    return NULL;
+}
+
+void deng_asr_close(void) {
+    pthread_t th;
+    bool join = false;
+    pid_t pid = -1;
+    int in_fd = -1;
+
+    pthread_mutex_lock(&g_asr_mu);
+    in_fd = g_asr_stdin;
+    g_asr_stdin = -1;
+    pid = g_asr_pid;
+    g_asr_pid = -1;
+    if (g_asr_reader_alive) {
+        th = g_asr_reader;
+        g_asr_reader_alive = false;
+        join = true;
+    }
+    cleanup_pending_pcm_locked();
+    atomic_store_explicit(&g_asr_state, ASR_STOPPED, memory_order_release);
+    pthread_mutex_unlock(&g_asr_mu);
+
+    if (in_fd >= 0) {
+        const char *quit_msg = "{\"cmd\":\"quit\"}\n";
+        ssize_t ignored = write(in_fd, quit_msg, strlen(quit_msg));
+        (void)ignored;
+        close(in_fd);
+    }
+    if (join) {
+        pthread_join(th, NULL);
+    }
+    if (pid > 0) {
+        int status = 0;
+        for (int i = 0; i < 20; i++) {
+            pid_t r = waitpid(pid, &status, WNOHANG);
+            if (r == pid || r < 0) {
+                pid = -1;
+                break;
+            }
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000L };
+            nanosleep(&ts, NULL);
+        }
+        if (pid > 0) {
+            kill(pid, SIGTERM);
+            waitpid(pid, &status, 0);
+        }
+    }
+}
+
+int32_t deng_asr_start(
+    const uint8_t *py_ptr, size_t py_len,
+    const uint8_t *worker_ptr, size_t worker_len,
+    const uint8_t *model_ptr, size_t model_len,
+    const uint8_t *tok_ptr, size_t tok_len
+) {
+    deng_asr_close();
+
+    char *py = dup_slice(py_ptr, py_len);
+    char *worker = dup_slice(worker_ptr, worker_len);
+    char *model = dup_slice(model_ptr, model_len);
+    char *tok = dup_slice(tok_ptr, tok_len);
+    if (!py || !worker || !model || !tok) {
+        free(py);
+        free(worker);
+        free(model);
+        free(tok);
+        return -1;
+    }
+
+    int in_pipe[2] = { -1, -1 };
+    int out_pipe[2] = { -1, -1 };
+    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) {
+        if (in_pipe[0] >= 0) close(in_pipe[0]);
+        if (in_pipe[1] >= 0) close(in_pipe[1]);
+        if (out_pipe[0] >= 0) close(out_pipe[0]);
+        if (out_pipe[1] >= 0) close(out_pipe[1]);
+        free(py);
+        free(worker);
+        free(model);
+        free(tok);
+        return -2;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        free(py);
+        free(worker);
+        free(model);
+        free(tok);
+        return -3;
+    }
+    if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        setenv("HF_HUB_OFFLINE", "1", 1);
+        setenv("TRANSFORMERS_OFFLINE", "1", 1);
+        setenv("PYTHONUNBUFFERED", "1", 1);
+        if (worker[0] == '\0') {
+            char *argv[] = { py, "--model-dir", model, "--tokenizer", tok, NULL };
+            execv(py, argv);
+        } else {
+            char *argv[] = { py, worker, "--model-dir", model, "--tokenizer", tok, NULL };
+            execv(py, argv);
+        }
+        _exit(127);
+    }
+
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    free(py);
+    free(worker);
+    free(model);
+    free(tok);
+
+    int *read_fd_arg = (int *)malloc(sizeof(int));
+    if (!read_fd_arg) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        kill(pid, SIGTERM);
+        waitpid(pid, NULL, 0);
+        return -4;
+    }
+    *read_fd_arg = out_pipe[0];
+
+    pthread_mutex_lock(&g_asr_mu);
+    g_asr_pid = pid;
+    g_asr_stdin = in_pipe[1];
+    g_asr_model[0] = '\0';
+    g_asr_result[0] = '\0';
+    g_asr_result_len = 0;
+    g_asr_cpu_ms = 0;
+    g_asr_error[0] = '\0';
+    atomic_store_explicit(&g_asr_state, ASR_LOADING, memory_order_release);
+    if (pthread_create(&g_asr_reader, NULL, asr_reader_main, read_fd_arg) != 0) {
+        free(read_fd_arg);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        g_asr_stdin = -1;
+        g_asr_pid = -1;
+        atomic_store_explicit(&g_asr_state, ASR_ERROR, memory_order_release);
+        pthread_mutex_unlock(&g_asr_mu);
+        kill(pid, SIGTERM);
+        waitpid(pid, NULL, 0);
+        return -5;
+    }
+    g_asr_reader_alive = true;
+    pthread_mutex_unlock(&g_asr_mu);
+    return 0;
+}
+
+int32_t deng_asr_status(void) {
+    return atomic_load_explicit(&g_asr_state, memory_order_acquire);
+}
+
+int32_t deng_asr_transcribe_last(int32_t hotwords_enabled) {
+    int32_t st = atomic_load_explicit(&g_asr_state, memory_order_acquire);
+    if (st != ASR_READY) {
+        return -1;
+    }
+    uint64_t count = atomic_load_explicit(&g_sample_count, memory_order_acquire);
+    if (count < 4800 || count > DENG_MAX_SAMPLES) {
+        return -2;
+    }
+
+    const char *base = getenv("XDG_RUNTIME_DIR");
+    if (!base || base[0] == '\0') base = "/tmp";
+    char tmpl[512];
+    snprintf(tmpl, sizeof(tmpl), "%s/deng-pcm-XXXXXX", base);
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return -3;
+    fchmod(fd, 0600);
+
+    pthread_mutex_lock(&g_audio_mu);
+    size_t total = count * sizeof(float);
+    const uint8_t *src = (const uint8_t *)g_samples;
+    size_t written = 0;
+    while (written < total) {
+        ssize_t w = write(fd, src + written, total - written);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            break;
+        }
+        written += (size_t)w;
+    }
+    pthread_mutex_unlock(&g_audio_mu);
+    close(fd);
+
+    if (written != total) {
+        unlink(tmpl);
+        return -4;
+    }
+
+    char cmd[768];
+    int clen = snprintf(
+        cmd,
+        sizeof(cmd),
+        "{\"cmd\":\"transcribe\",\"pcm_path\":\"%s\",\"hotwords\":%s}\n",
+        tmpl,
+        hotwords_enabled ? "true" : "false"
+    );
+    if (clen <= 0 || (size_t)clen >= sizeof(cmd)) {
+        unlink(tmpl);
+        return -5;
+    }
+
+    pthread_mutex_lock(&g_asr_mu);
+    if (g_asr_stdin < 0 || atomic_load_explicit(&g_asr_state, memory_order_acquire) != ASR_READY) {
+        pthread_mutex_unlock(&g_asr_mu);
+        unlink(tmpl);
+        return -6;
+    }
+    cleanup_pending_pcm_locked();
+    snprintf(g_pending_pcm, sizeof(g_pending_pcm), "%s", tmpl);
+    g_asr_result[0] = '\0';
+    g_asr_result_len = 0;
+    g_asr_cpu_ms = 0;
+    g_asr_error[0] = '\0';
+    atomic_store_explicit(&g_asr_state, ASR_TRANSCRIBING, memory_order_release);
+    ssize_t wrote = write(g_asr_stdin, cmd, (size_t)clen);
+    if (wrote != clen) {
+        cleanup_pending_pcm_locked();
+        snprintf(g_asr_error, sizeof(g_asr_error), "Failed to send audio to ASR worker.");
+        atomic_store_explicit(&g_asr_state, ASR_ERROR, memory_order_release);
+        pthread_mutex_unlock(&g_asr_mu);
+        return -7;
+    }
+    pthread_mutex_unlock(&g_asr_mu);
+    return 0;
+}
+
+int64_t deng_asr_take_result(uint8_t *out, size_t cap) {
+    pthread_mutex_lock(&g_asr_mu);
+    if (atomic_load_explicit(&g_asr_state, memory_order_acquire) != ASR_RESULT_READY) {
+        pthread_mutex_unlock(&g_asr_mu);
+        return -1;
+    }
+    uint64_t n = g_asr_result_len;
+    if (out && cap > 0) {
+        uint64_t copy_n = n < cap ? n : cap;
+        memcpy(out, g_asr_result, copy_n);
+        n = copy_n;
+    } else {
+        n = 0;
+    }
+    g_asr_result[0] = '\0';
+    g_asr_result_len = 0;
+    atomic_store_explicit(&g_asr_state, ASR_READY, memory_order_release);
+    pthread_mutex_unlock(&g_asr_mu);
+    return (int64_t)n;
+}
+
+uint64_t deng_asr_last_cpu_ms(void) {
+    pthread_mutex_lock(&g_asr_mu);
+    uint64_t ms = g_asr_cpu_ms;
+    pthread_mutex_unlock(&g_asr_mu);
+    return ms;
+}
+
+uint64_t deng_asr_copy_model(uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    pthread_mutex_lock(&g_asr_mu);
+    size_t len = strlen(g_asr_model);
+    if (len > cap) len = cap;
+    memcpy(out, g_asr_model, len);
+    pthread_mutex_unlock(&g_asr_mu);
+    return (uint64_t)len;
+}
+
+uint64_t deng_asr_copy_error(uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    pthread_mutex_lock(&g_asr_mu);
+    size_t len = strlen(g_asr_error);
+    if (len > cap) len = cap;
+    memcpy(out, g_asr_error, len);
+    pthread_mutex_unlock(&g_asr_mu);
+    return (uint64_t)len;
+}

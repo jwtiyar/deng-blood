@@ -1,0 +1,212 @@
+/// Explicit WAV + 4-column metadata.tsv sample exporter using Blood's pkg/audio.
+namespace deng_blood
+
+pub const SAMPLE_RATE: u32 = 16000u32
+pub const HEADER: str = "path\tsentence\tduration_s\traw_prediction\n"
+
+pub struct SampleSave {
+    pub filename: str
+    pub relative_path: str
+    pub total: u64
+}
+
+pub enum SampleError {
+    Failed { detail: str }
+}
+
+priv fn format_wav_name(num: u64) -> str {
+    "${format_take(num)}.wav"
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for cp in s.chars() {
+        if cp < 0x30u32 || cp > 0x39u32 { return false }
+    }
+    true
+}
+
+priv fn validate_metadata(existing: str) -> u64 fails { SampleError } {
+    if existing.is_empty() { return 0u64 }
+    if !existing.starts_with(HEADER) {
+        fail SampleError.Failed { detail: "Invalid metadata.tsv header. Repair it before saving." }
+    }
+    if !existing.ends_with("\n") {
+        fail SampleError.Failed { detail: "metadata.tsv is missing a trailing newline." }
+    }
+    let body = existing[HEADER.len()..existing.len() - 1].clone()
+    if body.is_empty() { return 0u64 }
+    let count: u64 = 0
+    for line in body.split("\n") {
+        let cols = line.split("\t")
+        if cols.len() != 4 {
+            fail SampleError.Failed { detail: "metadata.tsv contains a malformed row." }
+        }
+        count += 1
+    }
+    count
+}
+
+priv fn has_control(s: str) -> bool {
+    for cp in s.chars() {
+        if cp < 0x20u32 { return true }
+    }
+    false
+}
+
+priv fn next_wav_number(clips_dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(clips_dir) catch { std.sys.IoError { .. } => { return 1u64 } }
+    let next: u64 = 1
+    for entry in entries {
+        if !entry.name.ends_with(".wav") { continue }
+        let stem: view str = entry.name[0..entry.name.len() - 4]
+        if is_ascii_digits(stem) {
+            let num = std.num.parse_u64(stem) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            if num >= next { next = num + 1 }
+        }
+    }
+    next
+}
+
+pub fn save_sample(
+    data_dir: str,
+    samples: [f32],
+    sentence: str,
+    raw_prediction: str,
+) -> SampleSave needs { std.sys.Fs } fails { SampleError } {
+    if samples.len() == 0 {
+        fail SampleError.Failed { detail: "Recorded audio is empty." }
+    }
+    let norm_sentence = normalize_kurdish(sentence)
+    let norm_raw = raw_prediction.trim()
+    if norm_sentence.is_empty() || has_control(norm_sentence) {
+        fail SampleError.Failed { detail: "Corrected transcript is required." }
+    }
+    if norm_raw.is_empty() || has_control(norm_raw) {
+        fail SampleError.Failed { detail: "Raw prediction is invalid for this take." }
+    }
+
+    let root_st = std.sys.Fs.stat(data_dir) catch { std.sys.IoError { .. } => {
+        fail SampleError.Failed { detail: "Sample dataset folder is unavailable." }
+    } }
+    if !(root_st.kind is .Dir) {
+        fail SampleError.Failed { detail: "Sample dataset folder must be a real directory." }
+    }
+
+    let clips_dir = std.path.join(data_dir, "clips")
+    let clips_exists = std.sys.Fs.exists(clips_dir) catch { std.sys.IoError { .. } => false }
+    if !clips_exists {
+        std.sys.Fs.make_dir_all(clips_dir) catch { std.sys.IoError { .. } => {
+            fail SampleError.Failed { detail: "Could not create clips folder." }
+        } }
+    }
+    let clips_st = std.sys.Fs.stat(clips_dir) catch { std.sys.IoError { .. } => {
+        fail SampleError.Failed { detail: "Sample clips folder is unavailable." }
+    } }
+    if !(clips_st.kind is .Dir) {
+        fail SampleError.Failed { detail: "Sample clips folder must not be a symlink." }
+    }
+
+    let meta_path = std.path.join(data_dir, "metadata.tsv")
+    let existing = ""
+    let meta_exists = std.sys.Fs.exists(meta_path) catch { std.sys.IoError { .. } => false }
+    if meta_exists {
+        let meta_st = std.sys.Fs.stat(meta_path) catch { std.sys.IoError { .. } => {
+            fail SampleError.Failed { detail: "metadata.tsv is unavailable." }
+        } }
+        if !(meta_st.kind is .File) {
+            fail SampleError.Failed { detail: "metadata.tsv must be a regular file." }
+        }
+        existing = std.sys.Fs.read_text(meta_path) catch { _ => {
+            fail SampleError.Failed { detail: "Could not read metadata.tsv." }
+        } }
+    }
+    let prev_total = validate_metadata(existing)?
+
+    let wav_bytes = audio.encode_wav_mono_i16(samples, SAMPLE_RATE) catch { audio.Error { detail } => {
+        fail SampleError.Failed { detail: "WAV encode failed: ${detail}" }
+    } }
+
+    let num = next_wav_number(clips_dir)
+    let filename = format_wav_name(num)
+    let wav_path = std.path.join(clips_dir, filename)
+    loop (n: u64 = num) {
+        let candidate = format_wav_name(n)
+        let full = std.path.join(clips_dir, candidate)
+        let taken = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+        if taken { continue(n + 1) }
+        filename = candidate
+        wav_path = full
+        break
+    }
+
+    std.sys.Fs.write(wav_path, wav_bytes) catch { std.sys.IoError { .. } => {
+        fail SampleError.Failed { detail: "Could not write ${filename}." }
+    } }
+
+    let duration_s = samples.len().to_f64() / SAMPLE_RATE.to_f64()
+    let dur_str = format_decimal2(duration_s)
+    let rel = "clips/${filename}"
+    let next_meta = if existing.is_empty() { HEADER.clone() } else { existing.clone() }
+    next_meta.push("${rel}\t${norm_sentence}\t${dur_str}\t${norm_raw}\n")
+
+    let wrote_ok = true
+    std.sys.Fs.write_atomic(meta_path, next_meta) catch { std.sys.IoError { .. } => {
+        wrote_ok = false
+    } }
+    if !wrote_ok {
+        let rm_note = std.sys.Fs.remove(wav_path) catch { std.sys.IoError { .. } => {
+            fail SampleError.Failed { detail: "Could not update metadata.tsv (could not remove ${filename})." }
+        } }
+        let _ = rm_note
+        fail SampleError.Failed { detail: "Could not update metadata.tsv." }
+    }
+
+    SampleSave { filename, relative_path: rel, total: prev_total + 1 }
+}
+
+test "writes WAV and four-column metadata with sequential numbering" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-samples-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        let pcm: Vec<f32> = []
+        for _ in 0..16000u64 { pcm.push(0.1) }
+
+        let s1 = save_sample(root, pcm.view_of(), "دەباشە بڕۆ", "دەم ئەسر") catch { _ => { assert false; return } }
+        assert s1.filename == "0001.wav" && s1.relative_path == "clips/0001.wav" && s1.total == 1
+
+        let s2 = save_sample(root, pcm.view_of(), "سڵاو", "سڵاو") catch { _ => { assert false; return } }
+        assert s2.filename == "0002.wav" && s2.total == 2
+
+        let wav = std.sys.Fs.read(std.path.join(root, "clips/0001.wav"))?
+        assert wav.len() > 44 && wav[0] == 0x52u8 && wav[1] == 0x49u8 && wav[2] == 0x46u8 && wav[3] == 0x46u8
+
+        let meta = std.sys.Fs.read_text(std.path.join(root, "metadata.tsv"))?
+        assert meta.starts_with(HEADER)
+        assert meta.contains("clips/0001.wav\tدەباشە بڕۆ\t1.00\tدەم ئەسر\n")
+        assert meta.contains("clips/0002.wav\tسڵاو\t1.00\tسڵاو\n")
+    }
+}
+
+test "rejects malformed existing metadata without writing WAV" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-badmeta-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "metadata.tsv"), "bad\theader\n")?
+
+        let pcm: Vec<f32> = []
+        for _ in 0..1600u64 { pcm.push(0.0) }
+
+        let failed = false
+        let _ = save_sample(root, pcm.view_of(), "hi", "hi") catch { SampleError.Failed { .. } => {
+            failed = true
+            SampleSave { filename: "", relative_path: "", total: 0 }
+        } }
+        assert failed
+        let clips = std.sys.Fs.list(std.path.join(root, "clips"))?
+        assert clips.is_empty()
+    }
+}

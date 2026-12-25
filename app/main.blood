@@ -1,0 +1,400 @@
+/// CLI and native desktop window entrypoint for deng-blood.
+namespace deng_blood
+
+struct CliOpts {
+    asr_root: str = ""
+    model_dir: str = ""
+    data_dir: str = ""
+    headless_render: str = ""
+    demo_state: str = "idle"
+    smoke_test: bool = false
+}
+
+struct HostState {
+    app: DengState
+    inbox: Vec<Msg> = []
+}
+
+priv fn parse_cli(args: Vec<str>) -> CliOpts {
+    let opts = CliOpts {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--asr-root" && i + 1 < args.len() {
+            opts.asr_root = args[i + 1].clone()
+            i += 2
+        } else if a == "--model-dir" && i + 1 < args.len() {
+            opts.model_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--data-dir" && i + 1 < args.len() {
+            opts.data_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--headless-render" && i + 1 < args.len() {
+            opts.headless_render = args[i + 1].clone()
+            i += 2
+        } else if a == "--demo-state" && i + 1 < args.len() {
+            opts.demo_state = args[i + 1].clone()
+            i += 2
+        } else if a == "--smoke-test" {
+            opts.smoke_test = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    opts
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn resolve_project_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("DENG_ROOT") is .Some(v) && !v.is_empty() {
+        return v
+    }
+    if std.sys.Env.var("APPDIR") is .Some(v) && !v.is_empty() {
+        return v
+    }
+    if file_exists("worker/asr-worker/asr-worker") || file_exists("worker/asr_worker.py") {
+        return "."
+    }
+    if file_exists("../worker/asr-worker/asr-worker") || file_exists("../worker/asr_worker.py") {
+        return ".."
+    }
+    "/home/jwty/My-projects-Vibe/deng-blood"
+}
+
+priv fn has_valid_checkpoint(dir: str) -> bool needs { std.sys.Fs } {
+    let probe = try find_latest_checkpoint(dir)
+    probe is .Ok(_)
+}
+
+priv fn resolve_asr_root(explicit: str, project_root: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !explicit.is_empty() { return explicit.clone() }
+    if std.sys.Env.var("DENG_ASR_ROOT") is .Some(v) && !v.is_empty() {
+        return v
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.is_empty() {
+        let xdg_models = std.path.join(xdg, "deng/models")
+        if has_valid_checkpoint(xdg_models) { return xdg_models }
+    }
+    let home_models = if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        std.path.join(home, ".local/share/deng/models")
+    } else {
+        ""
+    }
+    if !home_models.is_empty() && has_valid_checkpoint(home_models) {
+        return home_models
+    }
+    let bundled = std.path.join(project_root, "models")
+    if has_valid_checkpoint(bundled) { return bundled }
+    let sibling = std.path.normalize(std.path.join(project_root, "../kurdish-asr"))
+    if has_valid_checkpoint(sibling) { return sibling }
+    let fallback_repo = "/home/jwty/My-projects-Vibe/kurdish-asr"
+    if has_valid_checkpoint(fallback_repo) { return fallback_repo }
+    if !home_models.is_empty() { home_models } else { fallback_repo }
+}
+
+priv fn resolve_data_dir(explicit: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir = if !explicit.is_empty() {
+        explicit.clone()
+    } else if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) && !xdg.is_empty() {
+        std.path.join(xdg, "deng/my_data")
+    } else if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        std.path.join(home, ".local/share/deng/my_data")
+    } else {
+        "/tmp/deng-my-data"
+    }
+    let mk = try std.sys.Fs.make_dir_all(dir)
+    if mk is .Err(e) {
+        std.sys.Stdio.eprintln("deng-blood: could not create data dir ${dir}: ${e}")
+    }
+    dir
+}
+
+priv fn resolve_python(project_root: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("DENG_PYTHON") is .Some(v) && !v.is_empty() {
+        return v
+    }
+    let c1 = std.path.normalize(std.path.join(project_root, "../deng/.venv/bin/python"))
+    if file_exists(c1) { return c1 }
+    let c2 = std.path.normalize(std.path.join(project_root, "../kurdish-asr/.venv/bin/python"))
+    if file_exists(c2) { return c2 }
+    "/usr/bin/python3"
+}
+
+priv fn resolve_asr_launch(project_root: str) -> (str, str) needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("DENG_WORKER_BIN") is .Some(bin) && !bin.is_empty() && file_exists(bin) {
+        return (bin, "")
+    }
+    let bundled = std.path.join(project_root, "worker/asr-worker/asr-worker")
+    if file_exists(bundled) {
+        return (bundled, "")
+    }
+    (resolve_python(project_root), std.path.join(project_root, "worker/asr_worker.py"))
+}
+
+priv fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    let _ = sh.font(FACE_SANS, "Geist", 0u8)
+    let _ = sh.font(FACE_SANS_BOLD, "Geist", 3u8)
+    let _ = sh.font(FACE_MONO, "Geist Mono", 0u8)
+    let _ = sh.font(FACE_ARABIC, "Noto Naskh Arabic", 0u8)
+}
+
+priv fn make_demo_state(kind: str) -> DengState {
+    if kind == "review" {
+        DengState {
+            phase: .Review
+            model_name: "ct2-ckb"
+            take_id: 1u64
+            duration_s: 3.4
+            elapsed_s: 3.4
+            cpu_s: 0.42
+            has_cpu: true
+            raw_text: "دەم ئەسر بڕۆ برا"
+            corrected_text: "دەباشە بڕۆ برا"
+            notice: "Copied to clipboard"
+        }
+    } else {
+        DengState {
+            phase: .Idle
+            model_name: "ct2-ckb"
+            notice: "Ready"
+        }
+    }
+}
+
+priv fn run_headless_render(out_path: str, demo_kind: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let state = make_demo_state(demo_kind)
+    let sh = ui.Window.open(1040.0, 760.0, "Deng", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("deng-blood: failed to open headless GPU surface")
+        return 1u8
+    }
+    defer sh.close()
+    register_fonts(mut sh)
+    let w = ui.Scene.new<Msg>(1040.0, 760.0)
+    // Render two frames so host text measurements settle before saving PNG.
+    for _ in 0..2u64 {
+        let kind = w.step_host_with(state, mut sh, draw_deng)
+        let _ = sh.present_offscreen(mut w, kind, w.wants_frame())
+    }
+    if !sh.screenshot(out_path) {
+        std.sys.Stdio.eprintln("deng-blood: screenshot failed for ${out_path}")
+        return 1u8
+    }
+    0u8
+}
+
+priv fn run_smoke_test(opts: CliOpts, project_root: str) -> u8 needs { Asr, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let asr_root = resolve_asr_root(opts.asr_root, project_root)
+    let explicit: Option<str> = if opts.model_dir.is_empty() { .None } else { .Some(opts.model_dir.clone()) }
+    let ckpt = resolve_checkpoint(explicit, asr_root) catch { e => {
+        match e {
+            ModelError.NotFound { detail } => std.sys.Stdio.eprintln("deng-blood: ${detail}")
+            ModelError.Invalid { detail } => std.sys.Stdio.eprintln("deng-blood: ${detail}")
+        }
+        return 1u8
+    } }
+    let (worker_exe, worker_script) = resolve_asr_launch(project_root)
+    let tok = std.path.join(project_root, "assets/whisper-multilingual-tokenizer.json")
+    let rc = Asr.start(worker_exe, worker_script, ckpt.path, tok)
+    if rc != 0 {
+        std.sys.Stdio.eprintln("deng-blood: failed to spawn ASR worker (${Asr.last_error()})")
+        Asr.close()
+        return 1u8
+    }
+    defer Asr.close()
+    for _ in 0..1200u64 {
+        let st = Asr.status()
+        if st == ASR_READY {
+            let loaded = Asr.model_name()
+            let label = if loaded.is_empty() { ckpt.name } else { loaded }
+            let out_res = try std.sys.Stdio.write_out(std.bytes.of_str("deng-blood ready: model=${label}\n").view_of())
+            if out_res is .Err(e) {
+                std.sys.Stdio.eprintln("deng-blood: stdout write failed: ${e}")
+                return 1u8
+            }
+            return 0u8
+        }
+        if st == ASR_ERROR {
+            std.sys.Stdio.eprintln("deng-blood: ASR worker error: ${Asr.last_error()}")
+            return 1u8
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    std.sys.Stdio.eprintln("deng-blood: timed out waiting for ASR worker")
+    1u8
+}
+
+priv fn draw_host(h: HostState, mut v: ui.View<Msg>) {
+    draw_deng(h.app, mut v)
+}
+
+priv fn on_host(mut h: HostState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .EditText { .. } => {
+            if h.app.phase is .Review {
+                let .EditText { text } = move msg else { return move cmds }
+                h.app.corrected_text = move text
+                h.app.error = ""
+            }
+        }
+        .PaletteQuery { .. } => {
+            let .PaletteQuery { text } = move msg else { return move cmds }
+            h.app.palette_query = move text
+        }
+        .OpenPalette => {
+            h.app.palette_open = true
+            h.app.palette_query = ""
+        }
+        .ClosePalette => {
+            h.app.palette_open = false
+            h.app.palette_query = ""
+        }
+        .RequestClear => {
+            if can_clear(h.app) { h.app.clear_open = true }
+        }
+        .CancelClear => {
+            h.app.clear_open = false
+        }
+        .Quit => {
+            h.app.quit_requested = true
+            cmds.quit()
+        }
+        _ => h.inbox.push(move msg)
+    }
+    move cmds
+}
+
+priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { AudioIO, Asr, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let asr_root = resolve_asr_root(opts.asr_root, project_root)
+    let data_dir = resolve_data_dir(opts.data_dir)
+    let explicit: Option<str> = if opts.model_dir.is_empty() { .None } else { .Some(opts.model_dir.clone()) }
+
+    let host = HostState {
+        app: DengState {
+            phase: .Loading
+            data_dir
+            notice: "Loading model…"
+        }
+    }
+
+    let resolved: Result<Checkpoint, ModelError> = try { Result.Ok(resolve_checkpoint(explicit, asr_root)?) } catch { e => Result.Err(e) }
+    match resolved {
+        .Ok(ckpt) => {
+            host.app.model_name = ckpt.name.clone()
+            let (worker_exe, worker_script) = resolve_asr_launch(project_root)
+            let tok = std.path.join(project_root, "assets/whisper-multilingual-tokenizer.json")
+            let rc = Asr.start(worker_exe, worker_script, ckpt.path, tok)
+            if rc != 0 {
+                host.app.phase = .Error
+                host.app.error = "Could not start ASR worker: ${Asr.last_error()}"
+                host.app.notice = "Model unavailable"
+            }
+        }
+        .Err(e) => {
+            host.app.phase = .Error
+            host.app.error = match e {
+                ModelError.NotFound { detail } => detail
+                ModelError.Invalid { detail } => detail
+            }
+            host.app.notice = "Model unavailable"
+        }
+    }
+    defer Asr.close()
+
+    // Initialize PortAudio after fork() so the worker process never inherits audio fds.
+    let _ = AudioIO.init()
+    defer AudioIO.shutdown()
+
+    let sh = ui.Window.open(1040.0, 760.0, "Deng · دەنگ", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("deng-blood: failed to open native window")
+        return 2u8
+    }
+    defer sh.close()
+    let _ = sh.set_min_size(860.0, 710.0)
+    register_fonts(mut sh)
+
+    let w = ui.Scene.new<Msg>(1040.0, 760.0)
+    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+    let text = ui.OutlineText {}
+    let last_copy_seq: u64 = 0
+
+    while !host.app.quit_requested {
+        let kind = w.step_host_with(host, mut sh, draw_host)
+        let active = w.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || active {
+            let _ = sh.present(mut w, kind, active)
+        }
+        if host.app.copy_seq != last_copy_seq {
+            let _ = sh.clipboard_write(host.app.pending_copy)
+            last_copy_seq = host.app.copy_seq
+        }
+        let wait_ms: u64 = match host.app.phase {
+            .Loading => 16u64
+            .Recording => 16u64
+            .Transcribing => 16u64
+            _ => 80u64
+        }
+        let alive = {
+            let slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+            sh.poll_inputs_with(wait_ms, mut slice, mut w, mut host, text, draw_host, on_host)
+        }
+        if !alive { break }
+        let needs_redraw = false
+        if !host.inbox.is_empty() {
+            let queued = std.mem.replace(mut host.inbox, [])
+            for msg in move queued {
+                apply_action(mut host.app, move msg)
+            }
+            needs_redraw = true
+        }
+        let prev_phase = host.app.phase
+        let prev_notice = host.app.notice.clone()
+        let prev_error = host.app.error.clone()
+        let prev_model = host.app.model_name.clone()
+        apply_action(mut host.app, .PollTick)
+        let animating = (host.app.phase is .Loading) || (host.app.phase is .Recording) || (host.app.phase is .Transcribing)
+        if needs_redraw || animating || host.app.phase != prev_phase || host.app.notice != prev_notice || host.app.error != prev_error || host.app.model_name != prev_model {
+            w.invalidate()
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, NativeC, LiveAudio, LiveAsr, ui.WindowHost } {
+        let opts = parse_cli(std.os.args())
+        let project_root = resolve_project_root()
+        if !opts.headless_render.is_empty() {
+            return run_headless_render(opts.headless_render, opts.demo_state)
+        }
+        if opts.smoke_test {
+            return run_smoke_test(opts, project_root)
+        }
+        run_desktop(opts, project_root)
+    }
+}
+
+test "resolve_asr_launch prefers bundled frozen worker binary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-launch-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let worker_dir = std.path.join(root, "worker/asr-worker")
+        std.sys.Fs.make_dir_all(worker_dir)?
+        let script = std.path.join(root, "worker/asr_worker.py")
+        std.sys.write_text(script, "")?
+        let (exe_dev, script_dev) = resolve_asr_launch(root)
+        assert script_dev == script && !exe_dev.is_empty()
+
+        let bundled = std.path.join(worker_dir, "asr-worker")
+        std.sys.write_text(bundled, "")?
+        let (exe_bin, script_bin) = resolve_asr_launch(root)
+        assert exe_bin == bundled && script_bin.is_empty()
+    }
+}

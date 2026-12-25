@@ -1,0 +1,11 @@
+Workspace {
+    members: [
+        "app",
+        "vendor/ui",
+        "vendor/ui.authority",
+        "vendor/ui.doc",
+        "vendor/ui.handoff",
+        "vendor/ui.render_plan",
+        "vendor/ui.tokens",
+    ]
+}

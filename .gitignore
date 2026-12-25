@@ -1,0 +1,10 @@
+.blood/
+deng-blood
+dist/
+build/
+.cache/
+*.AppImage
+*.log
+*.o
+__pycache__/
+*.pyc

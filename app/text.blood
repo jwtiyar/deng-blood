@@ -1,0 +1,146 @@
+/// Inference-only Sorani Kurdish Unicode normalization and dev-term cleanup.
+namespace deng_blood
+
+priv fn is_diacritic(cp: u32) -> bool {
+    cp >= 0x064Bu32 && cp <= 0x0652u32
+}
+
+priv fn is_whitespace(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32 || cp == 0x0Cu32 || cp == 0x0Bu32
+}
+
+priv fn is_sorani_vowel(cp: u32) -> bool {
+    cp == 0x06D5u32 || cp == 0x0627u32 || cp == 0x06C6u32 || cp == 0x0648u32 || cp == 0x06CEu32 || cp == 0x06CCu32
+}
+
+priv fn is_word_char(cp: u32) -> bool {
+    if is_whitespace(cp) { return false }
+    if (cp >= 0x30u32 && cp <= 0x39u32) || (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32) || cp == 0x5Fu32 {
+        return true
+    }
+    if cp >= 0x0600u32 && cp <= 0x06FFu32 {
+        // Treat Arabic/Sorani letters and marks as word characters, not punctuation.
+        return cp != 0x060Cu32 && cp != 0x061Bu32 && cp != 0x061Fu32
+    }
+    cp > 0x7Fu32
+}
+
+pub fn normalize_kurdish(input: str) -> str {
+    let cps: Vec<u32> = []
+    let pending_space = false
+    for raw in input.chars() {
+        let cp: u32 = raw
+        if cp == 0x064Au32 { cp = 0x06CCu32 }
+        else if cp == 0x0643u32 { cp = 0x06A9u32 }
+        if cp == 0x0640u32 || is_diacritic(cp) {
+            continue
+        }
+        if is_whitespace(cp) {
+            if !cps.is_empty() { pending_space = true }
+            continue
+        }
+        if pending_space {
+            cps.push(0x20u32)
+            pending_space = false
+        }
+        cps.push(cp)
+    }
+
+    let out = ""
+    let n = cps.len()
+    for i in 0..n {
+        let cp = cps[i]
+        if cp == 0x0647u32 {
+            let prev_word = if i > 0 { is_word_char(cps[i - 1]) } else { false }
+            let next_word = if i + 1 < n { is_word_char(cps[i + 1]) } else { false }
+            let next_vowel = if i + 1 < n { is_sorani_vowel(cps[i + 1]) } else { false }
+            if !prev_word || next_vowel {
+                cp = 0x06BEu32
+            } else if !next_word {
+                cp = 0x06D5u32
+            }
+        }
+        std.text.push_scalar(mut out, cp)
+    }
+    out
+}
+
+priv fn replace_phrase(text: str, from: str, to: str) -> str {
+    if !text.contains(from) { return text.clone() }
+    let out = ""
+    let pos: u64 = 0
+    let flen = from.len()
+    let tlen = text.len()
+    loop (p: u64 = pos) {
+        if p >= tlen { break }
+        let hit = text.find_from(from, p) catch { NotFound { .. } => {
+            let tail: view str = text[p..tlen]
+            out.push(tail)
+            break
+        } }
+        let before_ok = if hit == 0 {
+            true
+        } else {
+            let prev_idx = text.floor_char_boundary(hit - 1)
+            let d = std.text.decode_char(text, prev_idx)
+            let ch: u32 = d.c
+            !is_word_char(ch)
+        }
+        let after_idx = hit + flen
+        let after_ok = if after_idx >= tlen {
+            true
+        } else {
+            let d = std.text.decode_char(text, after_idx)
+            let ch: u32 = d.c
+            !is_word_char(ch)
+        }
+        if before_ok && after_ok {
+            let prefix: view str = text[p..hit]
+            out.push(prefix)
+            out.push(to)
+            continue(after_idx)
+        } else {
+            let chunk: view str = text[p..hit + flen]
+            out.push(chunk)
+            continue(hit + flen)
+        }
+    }
+    out
+}
+
+pub fn clean_transcript(input: str) -> str {
+    let text = normalize_kurdish(input)
+    // Longest phrases first so multi-word API variants match before substrings.
+    text = replace_phrase(text, "ئەی پی ئای", "API")
+    text = replace_phrase(text, "ئەیپی ئایی", "API")
+    text = replace_phrase(text, "ئەیپی ئای", "API")
+    text = replace_phrase(text, "ئەپی ئای", "API")
+    text = replace_phrase(text, "کۆمیت", "commit")
+    text = replace_phrase(text, "کۆمێت", "commit")
+    text = replace_phrase(text, "کۆمید", "commit")
+    text = replace_phrase(text, "پرۆمپت", "prompt")
+    text = replace_phrase(text, "پڕۆمپت", "prompt")
+    text = replace_phrase(text, "مۆدێل", "model")
+    text = replace_phrase(text, "چات", "chat")
+    text = replace_phrase(text, "کۆد", "code")
+    text = replace_phrase(text, "فایل", "file")
+    text = replace_phrase(text, "سکریپت", "script")
+    text = replace_phrase(text, "سکڕیپت", "script")
+    text
+}
+
+test "cleans dev terms and whitespace" {
+    assert clean_transcript("  ئەی پی ئای\nو کۆمیت بکە  ") == "API و commit بکە"
+}
+
+test "preserves Sorani words" {
+    assert clean_transcript("دەنگوباست چۆنە؟") == "دەنگوباست چۆنە؟"
+}
+
+test "normalizes Arabic keyboard heh" {
+    assert clean_transcript("هەموو باشه") == "ھەموو باشە"
+}
+
+test "normalizes Arabic yeh and kaf" {
+    assert normalize_kurdish("يك\u{0640}ك\u{064e}") == "یکک"
+}

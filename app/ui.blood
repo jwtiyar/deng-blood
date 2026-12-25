@@ -1,0 +1,943 @@
+/// Native GPU Take Sheet UI for deng-blood built on Blood's pkg/ui (wgpu + HarfBuzz).
+namespace deng_blood
+
+pub const FACE_SANS: u8 = 16u8
+pub const FACE_SANS_BOLD: u8 = 17u8
+pub const FACE_MONO: u8 = 18u8
+pub const FACE_ARABIC: u8 = 19u8
+
+// Warm dark studio palette matching Deng's Take Sheet design.
+priv fn c_bg() -> ui.Color { ui.Color.from_rgb(0x141210u32, 1.0) }
+priv fn c_card() -> ui.Color { ui.Color.from_rgb(0x1e1b16u32, 1.0) }
+priv fn c_raised() -> ui.Color { ui.Color.from_rgb(0x242019u32, 1.0) }
+priv fn c_popover() -> ui.Color { ui.Color.from_rgb(0x28241cu32, 1.0) }
+priv fn c_border() -> ui.Color { ui.Color.from_rgb(0x3b352au32, 1.0) }
+priv fn c_border_hi() -> ui.Color { ui.Color.from_rgb(0x52493au32, 1.0) }
+priv fn c_fg() -> ui.Color { ui.Color.from_rgb(0xefeae0u32, 1.0) }
+priv fn c_muted() -> ui.Color { ui.Color.from_rgb(0xa79e8du32, 1.0) }
+priv fn c_dim() -> ui.Color { ui.Color.from_rgb(0x7a7163u32, 1.0) }
+priv fn c_red() -> ui.Color { ui.Color.from_rgb(0xe5484du32, 1.0) }
+priv fn c_red_hover() -> ui.Color { ui.Color.from_rgb(0xec5b60u32, 1.0) }
+priv fn c_red_press() -> ui.Color { ui.Color.from_rgb(0xcb3a3fu32, 1.0) }
+priv fn c_red_soft() -> ui.Color { ui.Color.from_rgb(0x2e1718u32, 1.0) }
+priv fn c_amber() -> ui.Color { ui.Color.from_rgb(0xe8b04au32, 1.0) }
+priv fn c_amber_soft() -> ui.Color { ui.Color.from_rgb(0x2d2415u32, 1.0) }
+priv fn c_sage() -> ui.Color { ui.Color.from_rgb(0x9db88au32, 1.0) }
+priv fn c_sage_soft() -> ui.Color { ui.Color.from_rgb(0x1c2519u32, 1.0) }
+priv fn c_err() -> ui.Color { ui.Color.from_rgb(0xff8a80u32, 1.0) }
+priv fn c_err_bg() -> ui.Color { ui.Color.from_rgb(0x2d1615u32, 1.0) }
+priv fn c_backdrop() -> ui.Color { ui.Color.from_rgb(0x0c0a08u32, 0.74) }
+priv fn c_transparent() -> ui.Color { ui.Color.clear() }
+
+priv fn f_sans(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_SANS) }
+priv fn f_bold(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_SANS_BOLD) }
+priv fn f_mono(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_MONO) }
+priv fn f_arabic(pt: f32) -> ui.Font { ui.Font.aligned(pt, FACE_ARABIC, ui.TextAlign.Right) }
+priv fn f_arabic_left(pt: f32) -> ui.Font { ui.Font.aligned(pt, FACE_ARABIC, ui.TextAlign.Left) }
+
+priv fn phase_accent(p: AppPhase) -> ui.Color {
+    match p {
+        .Loading => c_amber()
+        .Idle => c_muted()
+        .Recording => c_red()
+        .Transcribing => c_amber()
+        .Review => c_sage()
+        .Error => c_err()
+    }
+}
+
+priv fn phase_soft_bg(p: AppPhase) -> ui.Color {
+    match p {
+        .Loading => c_amber_soft()
+        .Idle => c_raised()
+        .Recording => c_red_soft()
+        .Transcribing => c_amber_soft()
+        .Review => c_sage_soft()
+        .Error => c_err_bg()
+    }
+}
+
+priv fn bar_height_norm(i: u64, phase: AppPhase, level: f32, anim: f32) -> f32 {
+    let fi = i.to_f32()
+    let env = std.f32.sin((fi + 0.5) / 64.0 * 3.14159265)
+    let wave_a = 0.5 + 0.5 * std.f32.sin(fi * 0.42 + anim)
+    let wave_b = 0.5 + 0.5 * std.f32.sin(fi * 0.91 - anim * 1.4 + 1.2)
+    let shape = 0.22 + 0.48 * wave_a + 0.30 * wave_b
+    match phase {
+        .Recording => {
+            let amp = 0.32 + level * 1.35
+            let raw = (0.14 + shape * env * amp)
+            if raw > 0.96 { 0.96 } else { raw }
+        }
+        .Transcribing => {
+            let pulse = 0.45 + 0.45 * std.f32.sin(fi * 0.35 - anim * 2.1)
+            0.12 + 0.62 * env * pulse
+        }
+        .Review => {
+            let fixed = 0.35 + 0.45 * (0.5 + 0.5 * std.f32.sin(fi * 0.57 + 0.8))
+            let fixed2 = 0.5 + 0.5 * std.f32.cos(fi * 0.23 - 0.5)
+            0.14 + 0.78 * env * fixed * (0.55 + 0.45 * fixed2)
+        }
+        .Loading => 0.12 + 0.24 * env * (0.5 + 0.5 * std.f32.sin(fi * 0.28 + anim * 1.2))
+        .Idle => 0.08 + 0.14 * env * (0.5 + 0.5 * std.f32.sin(fi * 0.46 + 0.4))
+        .Error => 0.10 + 0.12 * env
+    }
+}
+
+priv fn draw_waveform(
+    mut c: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    phase: AppPhase,
+    level: f32,
+    anim: f32,
+) {
+    let mid_y = h * 0.5
+    let pad_x: f32 = 10.0
+    let usable = if w > pad_x * 2.0 { w - pad_x * 2.0 } else { 120.0 }
+    let step = usable / 64.0
+    let bar_w = if step > 4.0 { step * 0.56 } else { 2.0 }
+    let play_x = pad_x + usable * 0.61
+
+    // Center hairline baseline.
+    c.line(
+        ui.canvas.Pt.new(pad_x, mid_y),
+        ui.canvas.Pt.new(pad_x + usable, mid_y),
+        ui.canvas.StrokeStyle { width: 1.0, ink: c_border() },
+    )
+
+    let active_col = match phase {
+        .Recording => c_red()
+        .Transcribing => c_amber()
+        .Review => c_sage()
+        .Loading => c_amber()
+        .Idle => c_dim()
+        .Error => c_err()
+    }
+    let past_col = ui.Color.from_rgb(0x4a4337u32, 1.0)
+    let max_half = h * 0.40
+
+    for i in 0..64u64 {
+        let x = pad_x + (i.to_f32() + 0.5) * step
+        let norm = bar_height_norm(i, phase, level, anim)
+        let half = norm * max_half
+        let ink = if x <= play_x { active_col } else {
+            if phase is .Idle { past_col } else { ui.Color.over_srgb(past_col, active_col, 0.45) }
+        }
+        c.line(
+            ui.canvas.Pt.new(x, mid_y - half),
+            ui.canvas.Pt.new(x, mid_y + half),
+            ui.canvas.StrokeStyle { width: bar_w, ink, caps: 1u32 },
+        )
+    }
+
+    // Glowing 61% playhead line.
+    let head_col = if phase is .Recording { c_red() } else { c_amber() }
+    c.line(
+        ui.canvas.Pt.new(play_x, 6.0),
+        ui.canvas.Pt.new(play_x, h - 6.0),
+        ui.canvas.StrokeStyle { width: 7.0, ink: head_col.with_alpha(0.16), caps: 1u32 },
+    )
+    c.line(
+        ui.canvas.Pt.new(play_x, 6.0),
+        ui.canvas.Pt.new(play_x, h - 6.0),
+        ui.canvas.StrokeStyle { width: 3.0, ink: head_col.with_alpha(0.42), caps: 1u32 },
+    )
+    c.line(
+        ui.canvas.Pt.new(play_x, 4.0),
+        ui.canvas.Pt.new(play_x, h - 4.0),
+        ui.canvas.StrokeStyle { width: 1.5, ink: c_fg(), caps: 1u32 },
+    )
+}
+
+priv fn action_btn_style(mut v: ui.View<Msg>, enabled: bool, primary: bool, danger: bool) -> ui.StyleId {
+    if primary {
+        let bg = if enabled { c_red() } else { c_raised() }
+        let hov = if enabled { c_red_hover() } else { c_raised() }
+        let prs = if enabled { c_red_press() } else { c_raised() }
+        let fg = if enabled { ui.Color.from_rgb(0xfefbf6u32, 1.0) } else { c_dim() }
+        return v.style(ui.Style {
+            bg: .Some(bg)
+            hover_bg: .Some(hov)
+            pressed_bg: .Some(prs)
+            color: .Some(fg)
+            border_w: if enabled { 0.0 } else { 1.0 }
+            border: .Some(c_border())
+            radius: 10.0
+            pad: ui.Insets.xy(14.0, 12.0)
+            font: f_bold(13.0)
+            text_align: .Some(ui.TextAlign.Center)
+        })
+    }
+    if danger && enabled {
+        return v.style(ui.Style {
+            bg: .Some(c_err_bg())
+            hover_bg: .Some(ui.Color.from_rgb(0x3a1c1au32, 1.0))
+            pressed_bg: .Some(ui.Color.from_rgb(0x472321u32, 1.0))
+            color: .Some(c_err())
+            border_w: 1.0
+            border: .Some(ui.Color.from_rgb(0x63302du32, 1.0))
+            radius: 9.0
+            pad: ui.Insets.xy(12.0, 9.0)
+            font: f_sans(12.5)
+            text_align: .Some(ui.TextAlign.Center)
+        })
+    }
+    v.style(ui.Style {
+        bg: .Some(if enabled { c_raised() } else { c_card() })
+        hover_bg: .Some(if enabled { c_popover() } else { c_card() })
+        pressed_bg: .Some(if enabled { c_border() } else { c_card() })
+        color: .Some(if enabled { c_fg() } else { c_dim() })
+        border_w: 1.0
+        border: .Some(if enabled { c_border_hi() } else { c_border() })
+        radius: 9.0
+        pad: ui.Insets.xy(12.0, 9.0)
+        font: f_sans(12.5)
+        text_align: .Some(ui.TextAlign.Center)
+    })
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let out = ""
+    for raw in s.chars() {
+        let cp: u32 = raw
+        if cp >= 0x41u32 && cp <= 0x5Au32 {
+            cp += 0x20u32
+        }
+        std.text.push_scalar(mut out, cp)
+    }
+    out
+}
+
+priv fn palette_matches(query: str, title: str, hint: str) -> bool {
+    let q = to_lower_ascii(query.trim())
+    if q.is_empty() { return true }
+    to_lower_ascii(title).contains(q) || to_lower_ascii(hint).contains(q)
+}
+
+struct PaletteItem {
+    key: str
+    title: str
+    shortcut: str
+    action: str
+}
+
+priv fn draw_palette_item(
+    mut v: ui.View<Msg>,
+    item: PaletteItem,
+    enabled: bool,
+    query: str,
+) {
+    if !palette_matches(query, item.title, item.shortcut) { return }
+    let row_st = v.style(ui.Style {
+        bg: .Some(if enabled { c_raised() } else { c_popover() })
+        hover_bg: .Some(if enabled { c_border() } else { c_popover() })
+        pressed_bg: .Some(if enabled { c_border_hi() } else { c_popover() })
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(if enabled { c_fg() } else { c_dim() })
+        font: f_sans(13.0)
+    })
+    let key_box_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 5.0
+        pad: ui.Insets.xy(7.0, 3.0)
+    })
+    let key_st = v.style(ui.Style {
+        color: .Some(if enabled { c_amber() } else { c_dim() })
+        font: f_mono(11.0)
+    })
+    v.row(item.key, ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween, style: row_st }) { mut v =>
+        if enabled {
+            v.on_click(.PaletteRun { action: item.action.clone() })
+        }
+        v.text("label", item.title, title_st)
+        v.row("kbd_pill", ui.Box { w: .Hug, h: .Hug, style: key_box_st }) { mut v =>
+            v.text("kbd", item.shortcut, key_st)
+        }
+    }
+}
+
+priv fn draw_top_rail(s: DengState, mut v: ui.View<Msg>) {
+    let dot_col = if s.phase is .Recording { c_red() } else { c_red().with_alpha(0.92) }
+    let dot_st = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
+    let brand_en_st = v.style(ui.Style { color: .Some(c_fg()), font: f_bold(16.0) })
+    let brand_ckb_st = v.style(ui.Style { color: .Some(c_amber()), font: f_arabic_left(17.0) })
+    let sep_st = v.style(ui.Style { color: .Some(c_dim()), font: f_mono(11.0) })
+    let model_name = if s.model_name.is_empty() { "no model" } else { s.model_name }
+    let model_box_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        corners: .Capsule
+        pad: ui.Insets.xy(11.0, 5.0)
+    })
+    let model_st = v.style(ui.Style {
+        color: .Some(c_sage())
+        font: f_mono(11.5)
+    })
+    let cmd_st = v.style(ui.Style {
+        bg: .Some(c_raised())
+        hover_bg: .Some(c_popover())
+        pressed_bg: .Some(c_border())
+        border_w: 1.0
+        border: .Some(c_border_hi())
+        corners: .Capsule
+        pad: ui.Insets.xy(12.0, 5.0)
+        color: .Some(c_fg())
+        font: f_mono(11.5)
+    })
+
+    v.row("top_rail", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 9.0, align: ui.Align.Center }) { mut v =>
+            v.rect("brand_dot", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: dot_st })
+            v.text("brand_en", "DENG", brand_en_st)
+            v.text("brand_sep", "/", sep_st)
+            v.text("brand_ckb", "دەنگ", brand_ckb_st)
+        }
+        v.row("top_right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+            v.row("model_pill", ui.Box { w: .Hug, h: .Hug, style: model_box_st }) { mut v =>
+                v.text("model_badge", model_name, model_st)
+            }
+            v.button_box("cmd_btn", "Commands  Ctrl+K", .Hug, .Hug, cmd_st, .OpenPalette)
+        }
+    }
+}
+
+priv fn draw_slug_bar(s: DengState, mut v: ui.View<Msg>) {
+    let accent = phase_accent(s.phase)
+    let badge_box_st = v.style(ui.Style {
+        bg: .Some(phase_soft_bg(s.phase))
+        border_w: 1.0
+        border: .Some(accent.with_alpha(0.55))
+        corners: .Capsule
+        pad: ui.Insets.xy(10.0, 3.0)
+    })
+    let badge_st = v.style(ui.Style {
+        color: .Some(accent)
+        font: f_mono(10.5)
+    })
+    let tape_st = v.style(ui.Style { color: .Some(c_muted()), font: f_mono(11.0) })
+    let meta_st = v.style(ui.Style { color: .Some(c_fg()), font: f_mono(11.5) })
+    let meta_dim_st = v.style(ui.Style { color: .Some(c_dim()), font: f_mono(11.0) })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+
+    let take_str = "TAKE #${format_take(s.take_id)}"
+    let cpu_str = if s.has_cpu { "CPU ${format_decimal2(s.cpu_s)}s" } else { "CPU —" }
+    let dur_str = if s.duration_s > 0.0 { "${format_clock(s.duration_s)}" } else { "0:00.0" }
+
+    v.row("slug_bar", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween, style: bar_st }) { mut v =>
+        v.row("slug_left", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: ui.Align.Center }) { mut v =>
+            v.row("phase_pill_box", ui.Box { w: .Hug, h: .Hug, style: badge_box_st }) { mut v =>
+                v.text("phase_pill", phase_slug(s.phase), badge_st)
+            }
+            v.text("tape_label", phase_tape_label(s.phase), tape_st)
+        }
+        v.row("slug_right", ui.Box { w: .Hug, h: .Hug, gap: 14.0, align: ui.Align.Center }) { mut v =>
+            v.text("take_id", take_str, meta_st)
+            v.text("take_dur", dur_str, meta_dim_st)
+            v.text("take_cpu", cpu_str, meta_dim_st)
+        }
+    }
+}
+
+priv fn draw_waveform_deck(s: DengState, vp_w: f32, mut v: ui.View<Msg>) {
+    let deck_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 14.0
+        pad: ui.Insets.xy(18.0, 14.0)
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(c_muted()), font: f_mono(10.5) })
+    let clock_st = v.style(ui.Style { color: .Some(c_fg()), font: f_mono(24.0) })
+    let sub_st = v.style(ui.Style { color: .Some(c_dim()), font: f_mono(10.5) })
+    let canvas_w_raw = vp_w - 84.0
+    let canvas_w = if canvas_w_raw < 300.0 { 300.0 } else { if canvas_w_raw > 1400.0 { 1400.0 } else { canvas_w_raw } }
+    let shown_s = if s.phase is .Recording { s.elapsed_s } else { s.duration_s }
+    let phase = s.phase
+    let level = s.level
+    let anim = s.anim_phase
+
+    v.col("wave_deck", ui.Box { h: .Hug, gap: 8.0, style: deck_st }) { mut v =>
+        v.row("wave_head", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+            v.text("wave_title", "16 KHZ MONO · LOCAL CAPTURE", lbl_st)
+            v.row("wave_clock_row", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: ui.Align.Baseline }) { mut v =>
+                v.text("wave_marker", "61%", sub_st)
+                v.text("wave_clock", format_clock(shown_s), clock_st)
+            }
+        }
+        v.canvas("wave", ui.Size { w: canvas_w, h: 92.0 }) { mut c, _t =>
+            draw_waveform(mut c, canvas_w, 92.0, phase, level, anim)
+        }
+    }
+}
+
+priv fn draw_transport_rail(s: DengState, mut v: ui.View<Msg>) {
+    let rail_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 14.0
+        pad: ui.Insets.all(14.0)
+    })
+    let sec_st = v.style(ui.Style { color: .Some(c_dim()), font: f_mono(10.5) })
+    let rec_label = if s.phase is .Recording { "Stop  ·  Ctrl+Shift+Space" } else { "Record  ·  Ctrl+Shift+Space" }
+    let rec_st = action_btn_style(mut v, can_record(s), true, false)
+    let replay_st = action_btn_style(mut v, can_replay(s), false, false)
+    let copy_st = action_btn_style(mut v, can_copy(s), false, false)
+    let save_st = action_btn_style(mut v, can_save(s), false, false)
+    let clear_st = action_btn_style(mut v, can_clear(s), false, true)
+
+    let sw_track_st = v.style(ui.Style {
+        bg: .Some(if s.hotwords { c_amber() } else { c_border() })
+        corners: .Capsule
+        pad: ui.Insets { left: if s.hotwords { 20.0 } else { 3.0 }, top: 3.0, right: 3.0, bottom: 3.0 }
+    })
+    let sw_knob_st = v.style(ui.Style {
+        bg: .Some(if s.hotwords { c_bg() } else { c_fg() })
+        corners: .Circle
+    })
+    let sw_row_st = v.style(ui.Style {
+        bg: .Some(c_raised())
+        hover_bg: .Some(c_popover())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 9.0
+        pad: ui.Insets.xy(11.0, 9.0)
+    })
+    let sw_lbl_st = v.style(ui.Style { color: .Some(c_fg()), font: f_sans(12.0) })
+    let priv_st = v.style(ui.Style { color: .Some(c_dim()), font: f_sans(11.0) })
+    let div_st = v.style(ui.Style { bg: .Some(c_border()) })
+
+    v.col("transport_rail", ui.Box { w: .Fixed { pt: 248.0 }, h: .Fill, gap: 10.0, style: rail_st }) { mut v =>
+        v.text("tr_head", "TRANSPORT", sec_st)
+        v.button_box("btn_record", rec_label, .Fill, .Fixed { pt: 44.0 }, rec_st, .RecordToggle)
+        v.row("tr_pair_1", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            v.button_box("btn_replay", "Replay", .Fill, .Fixed { pt: 36.0 }, replay_st, .Replay)
+            v.button_box("btn_copy", "Copy", .Fill, .Fixed { pt: 36.0 }, copy_st, .Copy)
+        }
+        v.button_box("btn_save", if s.saved { "Saved" } else { "Save Sample  ·  Ctrl+S" }, .Fill, .Fixed { pt: 38.0 }, save_st, .SaveSample)
+        v.button_box("btn_clear", "Clear Take", .Fill, .Fixed { pt: 36.0 }, clear_st, .RequestClear)
+
+        v.rect("tr_div", ui.Box { h: .Fixed { pt: 1.0 }, style: div_st })
+        v.text("tr_mode_head", "TRANSCRIPTION", sec_st)
+        v.row("hotwords_toggle", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween, style: sw_row_st }) { mut v =>
+            v.on_click(.ToggleHotwords)
+            v.text("hw_lbl", "English dev hotwords", sw_lbl_st)
+            v.row("hw_track", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 20.0 }, align: ui.Align.Center, style: sw_track_st }) { mut v =>
+                v.rect("hw_knob", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: sw_knob_st })
+            }
+        }
+        v.spacer("tr_flex", .Hug, .Fill)
+        v.text_box(
+            "privacy_note",
+            "Offline on this machine. Audio stays in memory unless you press Save Sample.",
+            .Fill,
+            .Hug,
+            priv_st,
+        )
+    }
+}
+
+priv fn draw_stage_idle(s: DengState, mut v: ui.View<Msg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 14.0
+        pad: ui.Insets.all(26.0)
+    })
+    let kicker_st = v.style(ui.Style { color: .Some(phase_accent(s.phase)), font: f_mono(11.0) })
+    let title_st = v.style(ui.Style { color: .Some(c_fg()), font: f_bold(22.0) })
+    let ckb_st = v.style(ui.Style { color: .Some(c_amber()), font: f_arabic_left(18.0) })
+    let body_st = v.style(ui.Style { color: .Some(c_muted()), font: f_sans(13.5) })
+    let hint_box_st = v.style(ui.Style {
+        bg: .Some(c_raised())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    let kbd_st = v.style(ui.Style { color: .Some(c_amber()), font: f_mono(11.5) })
+    let hlbl_st = v.style(ui.Style { color: .Some(c_muted()), font: f_sans(12.0) })
+    let err_box_st = v.style(ui.Style {
+        bg: .Some(c_err_bg())
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x63302du32, 1.0))
+        radius: 9.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(c_err())
+        font: f_sans(12.5)
+    })
+
+    let heading = match s.phase {
+        .Loading => "Warming up local Sorani model…"
+        .Idle => "Ready for your next take"
+        .Recording => "Listening — speak naturally in Sorani"
+        .Transcribing => "Transcribing locally on CPU…"
+        .Error => "Check audio or model setup"
+        .Review => ""
+    }
+    let sub = match s.phase {
+        .Loading => "Loading CTranslate2 weights from kurdish-asr in offline mode."
+        .Idle => "Press Record or Ctrl+Shift+Space to capture up to 30 seconds of speech."
+        .Recording => "Press Stop when finished. Short pauses are handled automatically by VAD."
+        .Transcribing => "Applying Sorani Kurdish Unicode normalization and developer-term cleanup."
+        .Error => "Resolve the notice below, then retry recording."
+        .Review => ""
+    }
+
+    v.col("stage_card", ui.Box { w: .Fill, h: .Fill, gap: 16.0, justify: ui.Justify.Center, style: card_st }) { mut v =>
+        v.text("st_kicker", phase_slug(s.phase), kicker_st)
+        v.text_box("st_title", heading, .Fill, .Hug, title_st)
+        v.text("st_ckb", "قسە بکە بە کوردی — بە تەواوی لەسەر ئامێرەکەت", ckb_st)
+        v.text_box("st_body", sub, .Fill, .Hug, body_st)
+
+        if !s.error.is_empty() {
+            v.row("st_error_box", ui.Box { w: .Fill, h: .Hug, style: err_box_st }) { mut v =>
+                v.text_box("st_error", s.error, .Fill, .Hug, err_st)
+            }
+        }
+
+        v.row("hint_strip", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+            v.row("hint_rec", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: ui.Align.Center, style: hint_box_st }) { mut v =>
+                v.text("hr_k", "Ctrl+Shift+Space", kbd_st)
+                v.text("hr_l", "Record / Stop", hlbl_st)
+            }
+            v.row("hint_pal", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: ui.Align.Center, style: hint_box_st }) { mut v =>
+                v.text("hp_k", "Ctrl+K", kbd_st)
+                v.text("hp_l", "Commands", hlbl_st)
+            }
+            v.row("hint_hw", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: ui.Align.Center, style: hint_box_st }) { mut v =>
+                v.text("hh_k", "Ctrl+Shift+H", kbd_st)
+                v.text("hh_l", "Hotwords", hlbl_st)
+            }
+        }
+    }
+}
+
+priv fn draw_review_stage(s: DengState, mut v: ui.View<Msg>) {
+    let pane_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 14.0
+        pad: ui.Insets.all(16.0)
+    })
+    let pane_edit_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(if is_edited(s) { c_amber().with_alpha(0.65) } else { c_border_hi() })
+        radius: 14.0
+        pad: ui.Insets.all(16.0)
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(c_muted()), font: f_mono(10.5) })
+    let edit_badge_box_st = v.style(ui.Style {
+        bg: .Some(if is_edited(s) { c_amber_soft() } else { c_sage_soft() })
+        border_w: 1.0
+        border: .Some(if is_edited(s) { c_amber().with_alpha(0.45) } else { c_sage().with_alpha(0.45) })
+        corners: .Capsule
+        pad: ui.Insets.xy(8.0, 2.0)
+    })
+    let edit_badge_st = v.style(ui.Style {
+        color: .Some(if is_edited(s) { c_amber() } else { c_sage() })
+        font: f_mono(10.0)
+    })
+    let raw_text_st = v.style(ui.Style {
+        color: .Some(c_fg().with_alpha(0.90))
+        font: f_arabic(21.0)
+        text_align: .Some(ui.TextAlign.Right)
+    })
+    let edit_preview_st = v.style(ui.Style {
+        color: .Some(c_fg())
+        font: f_arabic(21.0)
+        text_align: .Some(ui.TextAlign.Right)
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(c_raised())
+        hover_bg: .Some(c_popover())
+        pressed_bg: .Some(c_popover())
+        border_w: 1.0
+        border: .Some(c_border_hi())
+        radius: 9.0
+        pad: ui.Insets.xy(12.0, 10.0)
+        color: .Some(c_fg())
+        font: f_arabic(17.0)
+        text_align: .Some(ui.TextAlign.Right)
+    })
+    let diff_card_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 12.0
+        pad: ui.Insets.xy(16.0, 12.0)
+    })
+    let rem_box_st = v.style(ui.Style {
+        bg: .Some(c_err_bg())
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x63302du32, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(9.0, 3.0)
+    })
+    let rem_chip_st = v.style(ui.Style {
+        color: .Some(c_err())
+        font: f_arabic_left(14.0)
+    })
+    let add_box_st = v.style(ui.Style {
+        bg: .Some(c_sage_soft())
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x3a4c35u32, 1.0))
+        radius: 6.0
+        pad: ui.Insets.xy(9.0, 3.0)
+    })
+    let add_chip_st = v.style(ui.Style {
+        color: .Some(c_sage())
+        font: f_arabic_left(14.0)
+    })
+    let diff_none_st = v.style(ui.Style { color: .Some(c_dim()), font: f_sans(12.0) })
+    let err_box_st = v.style(ui.Style {
+        bg: .Some(c_err_bg())
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x63302du32, 1.0))
+        radius: 9.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(c_err())
+        font: f_sans(12.0)
+    })
+
+    let diff = diff_words(s.raw_text, s.corrected_text, 12u64)
+
+    v.col("review_stage", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        if !s.error.is_empty() {
+            v.row("rev_err_box", ui.Box { w: .Fill, h: .Hug, style: err_box_st }) { mut v =>
+                v.text_box("rev_err", s.error, .Fill, .Hug, err_st)
+            }
+        }
+        v.row("review_panes", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            v.col("raw_pane", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
+                v.row("raw_head", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                    v.text("raw_lbl", "MACHINE HEARD", lbl_st)
+                    v.text("raw_ro", "READ ONLY", diff_none_st)
+                }
+                v.scroll("raw_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.text_box("raw_val", s.raw_text, .Fill, .Hug, raw_text_st)
+                }
+            }
+            v.col("edit_pane", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: pane_edit_st }) { mut v =>
+                v.row("edit_head", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                    v.text("edit_lbl", "YOUR TEXT", lbl_st)
+                    v.row("edit_state_box", ui.Box { w: .Hug, h: .Hug, style: edit_badge_box_st }) { mut v =>
+                        v.text("edit_state", if is_edited(s) { "EDITED" } else { "MATCHES RAW" }, edit_badge_st)
+                    }
+                }
+                v.scroll("edit_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.text_box("edit_val", s.corrected_text, .Fill, .Hug, edit_preview_st)
+                }
+                v.field(
+                    "edit_input",
+                    "Edit corrected Sorani text",
+                    s.corrected_text,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 46.0 }, style: field_st },
+                ) { move text => Msg.EditText { text } }
+            }
+        }
+        v.col("diff_strip", ui.Box { h: .Hug, gap: 8.0, style: diff_card_st }) { mut v =>
+            v.row("diff_head", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                v.text("diff_lbl", "DIFF", lbl_st)
+                v.text(
+                    "diff_count",
+                    if diff.changes == 0 { "No edits" } else { "${diff.changes} word changes" },
+                    if diff.changes == 0 { diff_none_st } else { lbl_st },
+                )
+            }
+            if diff.changes == 0 {
+                v.text("diff_empty", "Transcript matches machine output.", diff_none_st)
+            } else {
+                v.row("diff_tokens", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+                    for i in 0..diff.removed.len() {
+                        v.row("rem_box_${i}", ui.Box { w: .Hug, h: .Hug, style: rem_box_st }) { mut v =>
+                            v.text("rem_${i}", "− ${diff.removed[i]}", rem_chip_st)
+                        }
+                    }
+                    for j in 0..diff.added.len() {
+                        v.row("add_box_${j}", ui.Box { w: .Hug, h: .Hug, style: add_box_st }) { mut v =>
+                            v.text("add_${j}", "+ ${diff.added[j]}", add_chip_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_status_bar(s: DengState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+    let pill_st = v.style(ui.Style {
+        color: .Some(if s.saved { c_sage() } else { c_fg() })
+        font: f_sans(12.0)
+    })
+    let saved_box_st = v.style(ui.Style {
+        bg: .Some(c_sage_soft())
+        corners: .Capsule
+        pad: ui.Insets.xy(9.0, 2.0)
+    })
+    let saved_st = v.style(ui.Style {
+        color: .Some(c_sage())
+        font: f_mono(10.5)
+    })
+    let kbd_st = v.style(ui.Style { color: .Some(c_dim()), font: f_mono(10.5) })
+
+    v.row("status_bar", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween, style: bar_st }) { mut v =>
+        v.row("status_left", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: ui.Align.Center }) { mut v =>
+            v.text("notice_text", s.notice, pill_st)
+            if s.saved && !s.saved_path.is_empty() {
+                v.row("saved_pill", ui.Box { w: .Hug, h: .Hug, style: saved_box_st }) { mut v =>
+                    v.text("saved_path", s.saved_path, saved_st)
+                }
+            }
+        }
+        v.text("shortcuts_hint", "Ctrl+S Save  ·  Ctrl+Shift+C Copy  ·  Ctrl+Shift+P Replay  ·  Ctrl+Shift+L Clear", kbd_st)
+    }
+}
+
+priv fn draw_palette_overlay(s: DengState, mut v: ui.View<Msg>) {
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(c_backdrop())
+        overlay: true
+        blocks_input: true
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(c_popover())
+        border_w: 1.0
+        border: .Some(c_border_hi())
+        radius: 14.0
+        pad: ui.Insets.all(14.0)
+        shadow_blur: 24.0
+        shadow_dy: 10.0
+        shadow_alpha: 0.45
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border_hi())
+        radius: 9.0
+        pad: ui.Insets.xy(12.0, 9.0)
+        color: .Some(c_fg())
+        font: f_sans(13.0)
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(c_muted()), font: f_mono(10.5) })
+    let close_st = v.style(ui.Style {
+        bg: .Some(c_raised())
+        hover_bg: .Some(c_border())
+        color: .Some(c_muted())
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: f_mono(11.0)
+    })
+
+    v.col("palette_overlay", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center, style: backdrop_st }) { mut v =>
+        v.col("palette_card", ui.Box { w: .Fixed { pt: 480.0 }, h: .Hug, gap: 10.0, style: panel_st }) { mut v =>
+            v.row("pal_head", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                v.text("pal_title", "COMMANDS", lbl_st)
+                v.button_box("pal_close", "Esc", .Hug, .Hug, close_st, .ClosePalette)
+            }
+            v.field(
+                "pal_query",
+                "Filter commands",
+                s.palette_query,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field_st },
+            ) { move text => Msg.PaletteQuery { text } }
+            v.col("pal_list", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
+                draw_palette_item(mut v, PaletteItem { key: "pi_rec", title: if s.phase is .Recording { "Stop Recording" } else { "Start Recording" }, shortcut: "Ctrl+Shift+Space", action: "record" }, can_record(s), s.palette_query)
+                draw_palette_item(mut v, PaletteItem { key: "pi_rep", title: "Replay Last Clip", shortcut: "Ctrl+Shift+P", action: "replay" }, can_replay(s), s.palette_query)
+                draw_palette_item(mut v, PaletteItem { key: "pi_cpy", title: "Copy Corrected Text", shortcut: "Ctrl+Shift+C", action: "copy" }, can_copy(s), s.palette_query)
+                draw_palette_item(mut v, PaletteItem { key: "pi_sav", title: "Save Sample", shortcut: "Ctrl+S", action: "save" }, can_save(s), s.palette_query)
+                draw_palette_item(mut v, PaletteItem { key: "pi_hw", title: "Toggle English Dev Hotwords", shortcut: "Ctrl+Shift+H", action: "hotwords" }, !(s.phase is .Loading) && !(s.phase is .Recording) && !(s.phase is .Transcribing), s.palette_query)
+                draw_palette_item(mut v, PaletteItem { key: "pi_clr", title: "Clear Take", shortcut: "Ctrl+Shift+L", action: "clear" }, can_clear(s), s.palette_query)
+            }
+        }
+    }
+}
+
+priv fn draw_clear_overlay(mut v: ui.View<Msg>) {
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(c_backdrop())
+        overlay: true
+        blocks_input: true
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(c_popover())
+        border_w: 1.0
+        border: .Some(c_border_hi())
+        radius: 14.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 24.0
+        shadow_dy: 10.0
+        shadow_alpha: 0.45
+    })
+    let title_st = v.style(ui.Style { color: .Some(c_fg()), font: f_bold(16.0) })
+    let body_st = v.style(ui.Style { color: .Some(c_muted()), font: f_sans(13.0) })
+    let cancel_st = action_btn_style(mut v, true, false, false)
+    let clear_st = action_btn_style(mut v, true, true, true)
+
+    v.col("clear_overlay", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center, style: backdrop_st }) { mut v =>
+        v.col("clear_card", ui.Box { w: .Fixed { pt: 380.0 }, h: .Hug, gap: 14.0, style: panel_st }) { mut v =>
+            v.text("clr_title", "Clear current take?", title_st)
+            v.text_box("clr_body", "This discards the current transcript and waveform from memory. Saved clips remain intact.", .Fill, .Hug, body_st)
+            v.row("clr_actions", ui.Box { h: .Hug, gap: 10.0, justify: ui.Justify.End }) { mut v =>
+                v.button_box("clr_cancel", "Cancel", .Hug, .Fixed { pt: 36.0 }, cancel_st, .CancelClear)
+                v.button_box("clr_confirm", "Clear Take", .Hug, .Fixed { pt: 36.0 }, clear_st, .ConfirmClear)
+            }
+        }
+    }
+}
+
+pub fn draw_deng(s: DengState, mut v: ui.View<Msg>) {
+    let vp_w = v.width()
+    let root_st = v.style(ui.Style {
+        bg: .Some(c_bg())
+        pad: ui.Insets.all(20.0)
+    })
+
+    // Global keyboard shortcuts: physical Ctrl maps to `cmd` (MOD_PRIMARY) on Linux/Windows/macOS.
+    v.key(ui.KeyIn.Space, ui.Mods { cmd: true, shift: true }, .RecordToggle)
+    v.key(ui.KeyIn.Char { ch: 0x70u32 }, ui.Mods { cmd: true, shift: true }, .Replay)
+    v.key(ui.KeyIn.Char { ch: 0x63u32 }, ui.Mods { cmd: true, shift: true }, .Copy)
+    v.key(ui.KeyIn.Char { ch: 0x73u32 }, ui.Mods { cmd: true }, .SaveSample)
+    v.key(ui.KeyIn.Char { ch: 0x6cu32 }, ui.Mods { cmd: true, shift: true }, .RequestClear)
+    v.key(ui.KeyIn.Char { ch: 0x68u32 }, ui.Mods { cmd: true, shift: true }, .ToggleHotwords)
+    v.key(ui.KeyIn.Char { ch: 0x6bu32 }, ui.Mods { cmd: true }, .OpenPalette)
+    if s.palette_open {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .ClosePalette)
+    } else if s.clear_open {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelClear)
+    }
+
+    v.stack("root_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("shell", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+            draw_top_rail(s, mut v)
+            draw_slug_bar(s, mut v)
+            draw_waveform_deck(s, vp_w, mut v)
+            v.row("main_body", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                draw_transport_rail(s, mut v)
+                if s.phase is .Review {
+                    draw_review_stage(s, mut v)
+                } else {
+                    draw_stage_idle(s, mut v)
+                }
+            }
+            draw_status_bar(s, mut v)
+        }
+        if s.palette_open {
+            draw_palette_overlay(s, mut v)
+        }
+        if s.clear_open {
+            draw_clear_overlay(mut v)
+        }
+    }
+}
+
+test "draws idle Take Sheet and opens command palette headlessly" {
+    let s = DengState { phase: .Idle, model_name: "ct2-ckb", notice: "Ready" }
+    let w = ui.Scene.open<Msg>(128u64, 1040.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
+    s.palette_open = true
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
+    assert s.palette_open
+}
+
+test "draws review Take Sheet with Sorani Kurdish text and diff" {
+    let s = DengState {
+        phase: .Review
+        model_name: "ct2-ckb"
+        take_id: 1u64
+        duration_s: 3.4
+        elapsed_s: 3.4
+        cpu_s: 0.42
+        has_cpu: true
+        raw_text: "دەم ئەسر بڕۆ برا"
+        corrected_text: "دەباشە بڕۆ برا"
+        notice: "Copied to clipboard"
+    }
+    let w = ui.Scene.open<Msg>(128u64, 1040.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
+    assert is_edited(s)
+    assert diff_words(s.raw_text, s.corrected_text, 12u64).changes == 2u64
+}
+
+priv struct RecordSpy {
+    state: DengState
+    toggles: u64 = 0
+}
+
+priv fn spy_draw(spy: RecordSpy, mut v: ui.View<Msg>) {
+    draw_deng(spy.state, mut v)
+}
+
+priv fn spy_on(mut spy: RecordSpy, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .RecordToggle {
+        spy.toggles += 1
+    }
+    move cmds
+}
+
+test "Ctrl+Shift+Space primary modifier dispatches RecordToggle" {
+    let spy = RecordSpy { state: DengState { phase: .Idle, model_name: "ct2-ckb", notice: "Ready" } }
+    let w = ui.Scene.open<Msg>(128u64, 1040.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(spy, mut sh, ui.OutlineText {}, spy_draw)
+    w.input_with(mut spy, .Key { key: .Space, mods: ui.Mods { cmd: true, shift: true } }, spy_draw, spy_on)
+    assert spy.toggles == 1u64
+}
+
+test "activating and clicking btn_record dispatches RecordToggle and invalidate triggers rebuild" {
+    let spy = RecordSpy { state: DengState { phase: .Idle, model_name: "ct2-ckb", notice: "Ready" } }
+    let w = ui.Scene.open<Msg>(128u64, 1040.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(spy, mut sh, ui.OutlineText {}, spy_draw)
+    let btn_id = ui.key("root_stack").child("shell").child("main_body").child("transport_rail").child("btn_record")
+    w.input_with(mut spy, .Activate { id: btn_id }, spy_draw, spy_on)
+    assert spy.toggles == 1u64
+
+    let .Some(rect) = w.rect_of(btn_id) else {
+        assert false
+        return
+    }
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    w.input_with(mut spy, .Down { x: cx, y: cy }, spy_draw, spy_on)
+    w.input_with(mut spy, .Up { x: cx, y: cy }, spy_draw, spy_on)
+    assert spy.toggles == 2u64
+
+    // Flush the pending rebuild caused by pointer Down/Up before checking idle -> invalidate.
+    let _ = w.step_with(spy, mut sh, ui.OutlineText {}, spy_draw)
+    let idle_kind = w.step_with(spy, mut sh, ui.OutlineText {}, spy_draw)
+    assert idle_kind is ui.engine.FrameKind.Idle
+    spy.state.phase = .Recording
+    w.invalidate()
+    let rebuild_kind = w.step_with(spy, mut sh, ui.OutlineText {}, spy_draw)
+    assert !(rebuild_kind is ui.engine.FrameKind.Idle)
+}
