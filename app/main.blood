@@ -266,6 +266,19 @@ priv fn on_host(mut h: HostState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.
             let .PaletteQuery { text } = move msg else { return move cmds }
             h.app.palette_query = move text
         }
+        .ModelsPathInput { .. } => {
+            let .ModelsPathInput { text } = move msg else { return move cmds }
+            h.app.models_path_input = move text
+        }
+        .OpenModels => {
+            h.app.models_open = true
+            h.app.models_status = ""
+            h.inbox.push(.OpenModels)
+        }
+        .CloseModels => {
+            h.app.models_open = false
+            h.app.models_status = ""
+        }
         .OpenPalette => {
             h.app.palette_open = true
             h.app.palette_query = ""
@@ -292,12 +305,20 @@ priv fn on_host(mut h: HostState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.
 priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { AudioIO, Asr, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let asr_root = resolve_asr_root(opts.asr_root, project_root)
     let data_dir = resolve_data_dir(opts.data_dir)
-    let explicit: Option<str> = if opts.model_dir.is_empty() { .None } else { .Some(opts.model_dir.clone()) }
+    let models_dir = std.path.normalize(std.path.join(data_dir, "../models"))
+    let saved_explicit: Option<str> = if opts.model_dir.is_empty() {
+        load_active_model_path(data_dir)
+    } else {
+        .Some(opts.model_dir.clone())
+    }
+    let explicit: Option<str> = saved_explicit
 
     let host = HostState {
         app: DengState {
             phase: .Loading
-            data_dir
+            data_dir: data_dir.clone()
+            models_dir: models_dir.clone()
+            asr_root: asr_root.clone()
             notice: "Loading model…"
         }
     }
@@ -306,6 +327,7 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { AudioIO, Asr
     match resolved {
         .Ok(ckpt) => {
             host.app.model_name = ckpt.name.clone()
+            host.app.active_model_path = ckpt.path.clone()
             let (worker_exe, worker_script) = resolve_asr_launch(project_root)
             let tok = std.path.join(project_root, "assets/whisper-multilingual-tokenizer.json")
             let rc = Asr.start(worker_exe, worker_script, ckpt.path, tok)
@@ -371,7 +393,67 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { AudioIO, Asr
         if !host.inbox.is_empty() {
             let queued = std.mem.replace(mut host.inbox, [])
             for msg in move queued {
-                apply_action(mut host.app, move msg)
+                match msg {
+                    .ModelsImport => {
+                        let imported = import_model(host.app.models_path_input, host.app.models_dir) catch { e => {
+                            host.app.models_status = match e {
+                                ModelError.NotFound { detail } => detail
+                                ModelError.Invalid { detail } => detail
+                            }
+                            continue
+                        } }
+                        host.app.models_status = "Imported ${imported.name}."
+                        host.app.models_path_input = ""
+                        host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
+                    }
+                    .ModelsDelete { path } => {
+                        let ok = try delete_managed_model(path, host.app.models_dir, host.app.active_model_path)
+                        match ok {
+                            .Ok(_) => {
+                                host.app.models_status = "Deleted model."
+                                host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
+                            }
+                            .Err(e) => {
+                                host.app.models_status = match e {
+                                    ModelError.NotFound { detail } => detail
+                                    ModelError.Invalid { detail } => detail
+                                }
+                            }
+                        }
+                    }
+                    .ModelsUse { path } => {
+                        let target = try resolve_checkpoint(.Some(path.clone()), host.app.asr_root)
+                        match target {
+                            .Ok(ckpt) => {
+                                Asr.close()
+                                let (worker_exe, worker_script) = resolve_asr_launch(project_root)
+                                let tok = std.path.join(project_root, "assets/whisper-multilingual-tokenizer.json")
+                                let rc = Asr.start(worker_exe, worker_script, ckpt.path, tok)
+                                if rc != 0 {
+                                    host.app.phase = .Error
+                                    host.app.error = "Could not start ASR worker: ${Asr.last_error()}"
+                                    host.app.models_status = host.app.error.clone()
+                                } else {
+                                    host.app.model_name = ckpt.name.clone()
+                                    host.app.active_model_path = ckpt.path.clone()
+                                    save_active_model_path(host.app.data_dir, ckpt.path)
+                                    host.app.phase = .Loading
+                                    host.app.notice = "Loading model…"
+                                    host.app.error = ""
+                                    host.app.models_open = false
+                                    host.app.models_status = ""
+                                }
+                            }
+                            .Err(e) => {
+                                host.app.models_status = match e {
+                                    ModelError.NotFound { detail } => detail
+                                    ModelError.Invalid { detail } => detail
+                                }
+                            }
+                        }
+                    }
+                    _ => apply_action(mut host.app, move msg)
+                }
             }
             needs_redraw = true
         }

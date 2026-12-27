@@ -24,6 +24,12 @@ pub enum Msg {
     ClosePalette
     PaletteQuery { text: str }
     PaletteRun { action: str }
+    OpenModels
+    CloseModels
+    ModelsPathInput { text: str }
+    ModelsImport
+    ModelsUse { path: str }
+    ModelsDelete { path: str }
     EditText { text: str }
     EditChange { change: ui.FieldChange }
     PollTick
@@ -50,6 +56,13 @@ pub struct DengState {
     pub error: str = ""
     pub palette_open: bool = false
     pub palette_query: str = ""
+    pub models_open: bool = false
+    pub models_path_input: str = ""
+    pub models_status: str = ""
+    pub models_dir: str = ""
+    pub asr_root: str = ""
+    pub active_model_path: str = ""
+    pub models_list: Vec<ModelEntry> = []
     pub clear_open: bool = false
     pub pending_copy: str = ""
     pub copy_seq: u64 = 0
@@ -233,7 +246,23 @@ pub fn apply_action(
             else if action == "save" { apply_action(mut s, .SaveSample) }
             else if action == "hotwords" { apply_action(mut s, .ToggleHotwords) }
             else if action == "clear" { apply_action(mut s, .RequestClear) }
+            else if action == "models" { s.models_open = true }
         }
+        .OpenModels => {
+            s.models_open = true
+            s.models_status = ""
+            s.models_list = list_models(s.models_dir, s.asr_root)
+        }
+        .CloseModels => {
+            s.models_open = false
+            s.models_status = ""
+        }
+        .ModelsPathInput { text } => {
+            s.models_path_input = move text
+        }
+        .ModelsImport => {}
+        .ModelsUse { .. } => {}
+        .ModelsDelete { .. } => {}
         .EditText { text } => {
             if s.phase is .Review {
                 s.edit_field.set(text)
