@@ -27,6 +27,8 @@ pub enum Msg {
     OpenModels
     CloseModels
     ModelsPathInput { text: str }
+    ModelsBrowseGguf
+    ModelsBrowseCt2
     ModelsImport
     ModelsUse { path: str }
     ModelsDelete { path: str }
@@ -260,6 +262,8 @@ pub fn apply_action(
         .ModelsPathInput { text } => {
             s.models_path_input = move text
         }
+        .ModelsBrowseGguf => {}
+        .ModelsBrowseCt2 => {}
         .ModelsImport => {}
         .ModelsUse { .. } => {}
         .ModelsDelete { .. } => {}
