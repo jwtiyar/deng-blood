@@ -1,10 +1,23 @@
-/// Read-only discovery of valid CTranslate2 checkpoints produced by kurdish-asr.
+/// Discovery, validation, import, and deletion for CTranslate2 and transcribe.cpp GGUF models.
 namespace deng_blood
+
+@derive(Copy, Eq)
+pub enum ModelFormat {
+    Ct2
+    Gguf
+}
 
 pub struct Checkpoint {
     pub path: str
     pub name: str
     pub modified_ns: i64
+}
+
+pub struct ModelEntry {
+    pub name: str
+    pub path: str
+    pub format: ModelFormat
+    pub managed: bool
 }
 
 pub enum ModelError {
@@ -16,6 +29,57 @@ priv fn check_regular_file(path: str) -> Option<i64> needs { std.sys.Fs } {
     let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => { return .None } }
     if !(st.kind is .File) { return .None }
     .Some(st.modified.ns)
+}
+
+priv fn leaf_name(p: str) -> str {
+    let trimmed = p.trim()
+    while trimmed.ends_with("/") && trimmed.len() > 1 {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    let parts = trimmed.split("/")
+    if parts.is_empty() { trimmed } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn strip_gguf_ext(name: str) -> str {
+    if name.ends_with(".gguf") && name.len() > 5 {
+        name[0..name.len() - 5].clone()
+    } else if name.ends_with(".GGUF") && name.len() > 5 {
+        name[0..name.len() - 5].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn ends_with_gguf(path: str) -> bool {
+    path.ends_with(".gguf") || path.ends_with(".GGUF")
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(b, off).to_u64()
+    let hi = read_u32_le(b, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+pub fn validate_gguf_header(path: str) -> bool needs { std.sys.Fs } {
+    if !ends_with_gguf(path) { return false }
+    if check_regular_file(path).is_none() { return false }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return false } }
+    if data.len() < 16 { return false }
+    let s = data.view_of()
+    if s[0] != 0x47u8 || s[1] != 0x47u8 || s[2] != 0x55u8 || s[3] != 0x46u8 {
+        return false
+    }
+    let version = read_u32_le(s, 4)
+    if version != 2u32 && version != 3u32 { return false }
+    let tensors = read_u64_le(s, 8)
+    tensors > 0u64
 }
 
 priv fn inspect_checkpoint(dir_path: str, name: str) -> Option<Checkpoint> needs { std.sys.Fs } {
@@ -57,14 +121,148 @@ pub fn resolve_checkpoint(explicit: Option<str>, asr_root: str) -> Checkpoint ne
     match explicit {
         .None => find_latest_checkpoint(asr_root)?
         .Some(p) => {
-            let parts = p.split("/")
-            let leaf = if parts.is_empty() { p.clone() } else { parts[parts.len() - 1].clone() }
+            if ends_with_gguf(p) {
+                if validate_gguf_header(p) {
+                    return Checkpoint { path: p.clone(), name: strip_gguf_ext(leaf_name(p)), modified_ns: 0 }
+                }
+                fail ModelError.Invalid { detail: "Invalid GGUF model (expected transcribe.cpp GGUF v2/v3): ${p}" }
+            }
+            let leaf = leaf_name(p)
             match inspect_checkpoint(p, leaf) {
                 .Some(ckpt) => move ckpt
                 .None => fail ModelError.Invalid { detail: "Invalid CTranslate2 checkpoint: ${p}" }
             }
         }
     }
+}
+
+priv fn scan_models_dir(dir: str, managed: bool, ct2_prefix: str, mut out: Vec<ModelEntry>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let full = std.path.join(dir, entry.name)
+        if entry.kind is .Dir {
+            if !ct2_prefix.is_empty() && !entry.name.starts_with(ct2_prefix) { continue }
+            if inspect_checkpoint(full, entry.name) is .Some(ckpt) {
+                out.push(ModelEntry { name: ckpt.name, path: ckpt.path, format: .Ct2, managed })
+            }
+        } else if entry.kind is .File && ends_with_gguf(entry.name) {
+            if validate_gguf_header(full) {
+                out.push(ModelEntry { name: strip_gguf_ext(entry.name), path: full, format: .Gguf, managed })
+            }
+        }
+    }
+}
+
+pub fn list_models(models_dir: str, asr_root: str) -> Vec<ModelEntry> needs { std.sys.Fs } {
+    let out: Vec<ModelEntry> = []
+    scan_models_dir(models_dir, true, "", mut out)
+    if !asr_root.is_empty() && asr_root != models_dir {
+        scan_models_dir(asr_root, false, "ct2-ckb", mut out)
+        let gguf_dir = std.path.join(asr_root, "gguf")
+        scan_models_dir(gguf_dir, false, "", mut out)
+    }
+    move out
+}
+
+pub fn import_model(src_path: str, models_dir: str) -> ModelEntry needs { std.sys.Fs } fails { ModelError } {
+    let clean_src = src_path.trim()
+    if clean_src.is_empty() {
+        fail ModelError.Invalid { detail: "Enter a CTranslate2 folder path or a .gguf file path." }
+    }
+    let st = std.sys.Fs.stat(clean_src) catch { std.sys.IoError { .. } => {
+        fail ModelError.NotFound { detail: "Path not found: ${clean_src}" }
+    } }
+    std.sys.Fs.make_dir_all(models_dir) catch { std.sys.IoError { .. } => {
+        fail ModelError.Invalid { detail: "Could not create models folder: ${models_dir}" }
+    } }
+    if st.kind is .File {
+        if !validate_gguf_header(clean_src) {
+            fail ModelError.Invalid { detail: "Invalid GGUF file (expected transcribe.cpp GGUF v2/v3 with .gguf extension)." }
+        }
+        let name = leaf_name(clean_src)
+        let dest = std.path.join(models_dir, name)
+        let data = std.sys.Fs.read(clean_src) catch { std.sys.IoError { .. } => {
+            fail ModelError.Invalid { detail: "Could not read GGUF file: ${clean_src}" }
+        } }
+        std.sys.Fs.write(dest, data) catch { std.sys.IoError { .. } => {
+            fail ModelError.Invalid { detail: "Could not copy GGUF file into ${dest}" }
+        } }
+        return ModelEntry { name: strip_gguf_ext(name), path: dest, format: .Gguf, managed: true }
+    }
+    if st.kind is .Dir {
+        let leaf = leaf_name(clean_src)
+        if inspect_checkpoint(clean_src, leaf).is_none() {
+            fail ModelError.Invalid { detail: "Invalid CTranslate2 folder: expected config.json, model.bin, and vocabulary.json." }
+        }
+        let dest = std.path.join(models_dir, leaf)
+        std.sys.Fs.make_dir_all(dest) catch { std.sys.IoError { .. } => {
+            fail ModelError.Invalid { detail: "Could not create destination folder: ${dest}" }
+        } }
+        let names: [str; 4] = ["config.json", "model.bin", "vocabulary.json", "tokenizer.json"]
+        for i in 0..4u64 {
+            let fn_name = names[i]
+            let src_file = std.path.join(clean_src, fn_name)
+            if check_regular_file(src_file).is_some() {
+                let data = std.sys.Fs.read(src_file) catch { std.sys.IoError { .. } => {
+                    fail ModelError.Invalid { detail: "Could not read ${src_file}" }
+                } }
+                let dst_file = std.path.join(dest, fn_name)
+                std.sys.Fs.write(dst_file, data) catch { std.sys.IoError { .. } => {
+                    fail ModelError.Invalid { detail: "Could not write ${dst_file}" }
+                } }
+            }
+        }
+        return ModelEntry { name: leaf, path: dest, format: .Ct2, managed: true }
+    }
+    fail ModelError.Invalid { detail: "Select a regular .gguf file or CTranslate2 directory." }
+}
+
+pub fn delete_managed_model(path: str, models_dir: str, active_path: str) needs { std.sys.Fs } fails { ModelError } {
+    if !active_path.is_empty() && path == active_path {
+        fail ModelError.Invalid { detail: "Switch to another model before deleting the active model." }
+    }
+    let prefix = if models_dir.ends_with("/") { models_dir.clone() } else { "${models_dir}/" }
+    if !path.starts_with(prefix) {
+        fail ModelError.Invalid { detail: "Only imported models in Deng's models folder can be deleted." }
+    }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => {
+        fail ModelError.NotFound { detail: "Model not found: ${path}" }
+    } }
+    if st.kind is .File {
+        std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {
+            fail ModelError.Invalid { detail: "Could not delete file: ${path}" }
+        } }
+        return
+    }
+    if st.kind is .Dir {
+        std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => {
+            fail ModelError.Invalid { detail: "Could not delete folder: ${path}" }
+        } }
+        return
+    }
+    fail ModelError.Invalid { detail: "Refusing to delete non-regular entry: ${path}" }
+}
+
+pub fn load_active_model_path(data_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let cfg = std.path.join(data_dir, "active_model.txt")
+    let bytes = std.sys.Fs.read(cfg) catch { _ => { return .None } }
+    let raw = std.text.from_utf8_slice(bytes.view_of()) catch { _ => { return .None } }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    if ends_with_gguf(trimmed) {
+        if validate_gguf_header(trimmed) { .Some(trimmed) } else { .None }
+    } else if inspect_checkpoint(trimmed, leaf_name(trimmed)).is_some() {
+        .Some(trimmed)
+    } else {
+        .None
+    }
+}
+
+pub fn save_active_model_path(data_dir: str, path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.make_dir_all(data_dir) catch { _ => {} }
+    let cfg = std.path.join(data_dir, "active_model.txt")
+    let _ = std.sys.write_text(cfg, path) catch { _ => {} }
 }
 
 test "selects newest valid checkpoint and skips broken or non-matching dirs" {
@@ -119,5 +317,40 @@ test "ignores symlinked checkpoint directory" {
 
         let chosen = find_latest_checkpoint(root) catch { _ => { assert false; return } }
         assert chosen.name == "ct2-ckb"
+    }
+}
+
+test "validates GGUF header, imports models, lists CT2 and GGUF, and guards delete" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-gguf-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let models_dir = std.path.join(root, "managed")
+        let asr_root = std.path.join(root, "asr")
+        std.sys.Fs.make_dir_all(std.path.join(asr_root, "ct2-ckb"))?
+        std.sys.write_text(std.path.join(asr_root, "ct2-ckb/config.json"), "{}")?
+        std.sys.write_text(std.path.join(asr_root, "ct2-ckb/vocabulary.json"), "[]")?
+        std.sys.write_text(std.path.join(asr_root, "ct2-ckb/model.bin"), "ct2")?
+
+        let good_gguf = std.path.join(root, "whisper-small-ckb-Q8_0.gguf")
+        let hdr: Vec<u8> = [0x47u8, 0x47u8, 0x55u8, 0x46u8, 3u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        std.sys.Fs.write(good_gguf, hdr)?
+        assert validate_gguf_header(good_gguf)
+
+        let bad_gguf = std.path.join(root, "bad.gguf")
+        std.sys.write_text(bad_gguf, "NOTG000000000000")?
+        assert !validate_gguf_header(bad_gguf)
+
+        let imported = import_model(good_gguf, models_dir) catch { _ => { assert false; return } }
+        assert imported.format is .Gguf && imported.managed
+
+        let entries = list_models(models_dir, asr_root)
+        assert entries.len() == 2
+
+        save_active_model_path(root, imported.path)
+        assert load_active_model_path(root) is .Some(saved) && saved == imported.path
+
+        delete_managed_model(imported.path, models_dir, "") catch { _ => { assert false; return } }
+        assert list_models(models_dir, asr_root).len() == 1
     }
 }

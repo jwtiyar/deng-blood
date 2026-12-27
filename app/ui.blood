@@ -303,6 +303,7 @@ priv fn draw_top_rail(s: DengState, mut v: ui.View<Msg>) {
             v.row("model_pill", ui.Box { w: .Hug, h: .Hug, style: model_box_st }) { mut v =>
                 v.text("model_badge", model_name, model_st)
             }
+            v.button_box("models_btn", "Models", .Hug, .Hug, cmd_st, .OpenModels)
             v.button_box("cmd_btn", "Commands  Ctrl+K", .Hug, .Hug, cmd_st, .OpenPalette)
         }
     }
@@ -775,6 +776,113 @@ priv fn draw_palette_overlay(s: DengState, mut v: ui.View<Msg>) {
                 draw_palette_item(mut v, PaletteItem { key: "pi_sav", title: "Save Sample", shortcut: "Ctrl+S", action: "save" }, can_save(s), s.palette_query)
                 draw_palette_item(mut v, PaletteItem { key: "pi_hw", title: "Toggle English Dev Hotwords", shortcut: "Ctrl+Shift+H", action: "hotwords" }, !(s.phase is .Loading) && !(s.phase is .Recording) && !(s.phase is .Transcribing), s.palette_query)
                 draw_palette_item(mut v, PaletteItem { key: "pi_clr", title: "Clear Take", shortcut: "Ctrl+Shift+L", action: "clear" }, can_clear(s), s.palette_query)
+                draw_palette_item(mut v, PaletteItem { key: "pi_mod", title: "Manage Models (CT2 / GGUF)", shortcut: "", action: "models" }, !(s.phase is .Recording) && !(s.phase is .Transcribing), s.palette_query)
+            }
+        }
+    }
+}
+
+priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(c_backdrop())
+        overlay: true
+        blocks_input: true
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(c_popover())
+        border_w: 1.0
+        border: .Some(c_border_hi())
+        radius: 14.0
+        pad: ui.Insets.all(18.0)
+        shadow_blur: 24.0
+        shadow_dy: 10.0
+        shadow_alpha: 0.45
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(c_muted()), font: f_mono(10.5) })
+    let body_st = v.style(ui.Style { color: .Some(c_muted()), font: f_sans(12.0) })
+    let name_st = v.style(ui.Style { color: .Some(c_fg()), font: f_sans(12.5) })
+    let badge_st = v.style(ui.Style { color: .Some(c_amber()), font: f_mono(10.0) })
+    let active_st = v.style(ui.Style { color: .Some(c_sage()), font: f_mono(10.0) })
+    let row_st = v.style(ui.Style {
+        bg: .Some(c_raised())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border_hi())
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 8.0)
+        color: .Some(c_fg())
+        font: f_mono(11.5)
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(c_raised())
+        hover_bg: .Some(c_border())
+        color: .Some(c_muted())
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: f_mono(11.0)
+    })
+    let use_st = action_btn_style(mut v, true, false, false)
+    let import_st = action_btn_style(mut v, true, true, false)
+    let del_st = action_btn_style(mut v, true, false, true)
+
+    v.col("models_overlay", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center, style: backdrop_st }) { mut v =>
+        v.col("models_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, gap: 10.0, style: panel_st }) { mut v =>
+            v.row("mod_head", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                v.text("mod_title", "MODELS (CT2 / GGUF)", lbl_st)
+                v.button_box("mod_close", "Esc", .Hug, .Hug, close_st, .CloseModels)
+            }
+            v.text_box(
+                "mod_hint",
+                "Paste a CTranslate2 folder path (config.json, model.bin, vocabulary.json) or a transcribe.cpp .gguf file path. Legacy whisper.cpp .bin files are not supported.",
+                .Fill,
+                .Hug,
+                body_st,
+            )
+            v.col("mod_list", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                if s.models_list.is_empty() {
+                    v.text("mod_empty", "No models found.", body_st)
+                }
+                for i in 0..s.models_list.len() {
+                    let entry = s.models_list[i]
+                    let is_active = entry.path == s.active_model_path
+                    let fmt_tag = if entry.format is .Gguf { "GGUF" } else { "CT2" }
+                    let src_tag = if entry.managed { "imported" } else { "workspace" }
+                    v.row("mod_row_${i}", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween, style: row_st }) { mut v =>
+                        v.row("mod_info_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+                            v.text("mod_name_${i}", entry.name, name_st)
+                            v.text("mod_fmt_${i}", "[${fmt_tag} · ${src_tag}]", badge_st)
+                            if is_active {
+                                v.text("mod_act_${i}", "ACTIVE", active_st)
+                            }
+                        }
+                        v.row("mod_acts_${i}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: ui.Align.Center }) { mut v =>
+                            if !is_active {
+                                v.button_box("mod_use_${i}", "Use", .Hug, .Fixed { pt: 28.0 }, use_st, .ModelsUse { path: entry.path.clone() })
+                                if entry.managed {
+                                    v.button_box("mod_del_${i}", "Delete", .Hug, .Fixed { pt: 28.0 }, del_st, .ModelsDelete { path: entry.path.clone() })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            v.row("mod_import_row", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+                v.field(
+                    "mod_path_input",
+                    "Path to CT2 folder or .gguf file",
+                    s.models_path_input,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st },
+                ) { move text => Msg.ModelsPathInput { text } }
+                v.button_box("mod_import_btn", "Import", .Hug, .Fixed { pt: 36.0 }, import_st, .ModelsImport)
+            }
+            if !s.models_status.is_empty() {
+                v.text_box("mod_status", s.models_status, .Fill, .Hug, body_st)
             }
         }
     }
@@ -830,6 +938,8 @@ pub fn draw_deng(s: DengState, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 0x6bu32 }, ui.Mods { cmd: true }, .OpenPalette)
     if s.palette_open {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .ClosePalette)
+    } else if s.models_open {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModels)
     } else if s.clear_open {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelClear)
     }
@@ -851,6 +961,9 @@ pub fn draw_deng(s: DengState, mut v: ui.View<Msg>) {
         }
         if s.palette_open {
             draw_palette_overlay(s, mut v)
+        }
+        if s.models_open {
+            draw_models_overlay(s, mut v)
         }
         if s.clear_open {
             draw_clear_overlay(mut v)

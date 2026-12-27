@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Minimal offline faster-whisper JSONL stdio worker for deng-blood.
+"""Minimal offline ASR JSONL stdio worker for deng-blood.
 
-Zero HTTP, zero GUI dependencies. Loads a single ct2-ckb* checkpoint offline
-with strict vocabulary validation against Deng's bundled Whisper tokenizer and
-emits raw Whisper transcripts (Sorani normalization runs in Blood).
+Supports CTranslate2 directories (faster-whisper) and transcribe.cpp GGUF files
+(via transcribe-cli). Zero HTTP, zero GUI dependencies.
 """
 
 from __future__ import annotations
@@ -11,8 +10,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import struct
+import subprocess
 import sys
+import tempfile
 import time
+import wave
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -20,11 +24,54 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
 DEFAULT_HOTWORDS = "prompt API commit model chat code file script"
+_GGUF_MAGIC = b"GGUF"
 
 
 def emit(obj: dict) -> None:
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+def find_transcribe_cli() -> Path | None:
+    env_bin = os.environ.get("DENG_TRANSCRIBE_CLI", "").strip()
+    if env_bin:
+        candidate = Path(env_bin).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which("transcribe-cli")
+    if found:
+        return Path(found)
+    local = Path.home() / ".local" / "bin" / "transcribe-cli"
+    if local.is_file() and os.access(local, os.X_OK):
+        return local
+    return None
+
+
+def validate_gguf(model_path: Path) -> Path:
+    resolved = model_path.resolve(strict=True)
+    if resolved.suffix.lower() != ".gguf" or not resolved.is_file():
+        raise RuntimeError(f"Expected a regular .gguf file: {model_path}")
+    with resolved.open("rb") as fh:
+        header = fh.read(16)
+    if len(header) < 16 or header[:4] != _GGUF_MAGIC:
+        raise RuntimeError("Invalid GGUF header (expected transcribe.cpp GGUF v2/v3)")
+    version = struct.unpack_from("<I", header, 4)[0]
+    tensors = struct.unpack_from("<Q", header, 8)[0]
+    if version not in (2, 3) or tensors == 0:
+        raise RuntimeError(f"Unsupported GGUF metadata (version={version}, tensors={tensors})")
+    return resolved
+
+
+def write_pcm16_wav(path: Path, audio, sample_rate: int = 16000) -> None:
+    import numpy as np
+
+    clipped = np.clip(np.asarray(audio, dtype=np.float32).reshape(-1), -1.0, 1.0)
+    pcm16 = (clipped * 32767.0).astype("<i2")
+    with wave.open(str(path), "wb") as fh:
+        fh.setnchannels(1)
+        fh.setsampwidth(2)
+        fh.setframerate(sample_rate)
+        fh.writeframes(pcm16.tobytes())
 
 
 def load_whisper(checkpoint_path: Path, tokenizer_asset: Path):
@@ -78,11 +125,30 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--tokenizer", type=Path, required=True)
+    parser.add_argument("--format", choices=("auto", "ct2", "gguf"), default="auto")
     args = parser.parse_args()
 
+    model_path = args.model_dir
+    is_gguf = args.format == "gguf" or (
+        args.format == "auto" and model_path.suffix.lower() == ".gguf"
+    )
+
+    model = None
+    gguf_path: Path | None = None
+    transcribe_cli: Path | None = None
+
     try:
-        model = load_whisper(args.model_dir, args.tokenizer)
-        emit({"event": "ready", "model": args.model_dir.resolve().name})
+        if is_gguf:
+            gguf_path = validate_gguf(model_path)
+            transcribe_cli = find_transcribe_cli()
+            if transcribe_cli is None:
+                raise RuntimeError(
+                    "GGUF runtime (transcribe-cli) not found on PATH or DENG_TRANSCRIBE_CLI"
+                )
+            emit({"event": "ready", "model": gguf_path.stem, "format": "gguf"})
+        else:
+            model = load_whisper(model_path, args.tokenizer)
+            emit({"event": "ready", "model": model_path.resolve().name, "format": "ct2"})
     except Exception as exc:
         emit({"event": "error", "message": f"Model load failed: {exc}"})
         return 1
@@ -112,16 +178,47 @@ def main() -> int:
             raw_bytes = pcm_path.read_bytes()
             audio = np.frombuffer(raw_bytes, dtype="<f4")
             started = time.process_time()
-            kwargs = {
-                "language": "fa",
-                "beam_size": 5,
-                "vad_filter": True,
-                "condition_on_previous_text": False,
-            }
-            if hotwords:
-                kwargs["hotwords"] = hotwords
-            segments, _info = model.transcribe(audio, **kwargs)
-            text = " ".join(seg.text for seg in segments).strip()
+            if is_gguf:
+                assert gguf_path is not None and transcribe_cli is not None
+                fd, wav_name = tempfile.mkstemp(prefix="deng-gguf-", suffix=".wav")
+                os.close(fd)
+                wav_path = Path(wav_name)
+                try:
+                    write_pcm16_wav(wav_path, audio, sample_rate=16000)
+                    proc = subprocess.run(
+                        [
+                            str(transcribe_cli),
+                            "--model",
+                            str(gguf_path),
+                            "-l",
+                            "fa",
+                            "--timestamps",
+                            "none",
+                            str(wav_path),
+                        ],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                finally:
+                    wav_path.unlink(missing_ok=True)
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout).strip().splitlines()
+                    msg = detail[-1] if detail else f"exit code {proc.returncode}"
+                    raise RuntimeError(f"transcribe-cli failed: {msg}")
+                text = proc.stdout.strip()
+            else:
+                kwargs = {
+                    "language": "fa",
+                    "beam_size": 5,
+                    "vad_filter": True,
+                    "condition_on_previous_text": False,
+                }
+                if hotwords:
+                    kwargs["hotwords"] = hotwords
+                segments, _info = model.transcribe(audio, **kwargs)
+                text = " ".join(seg.text for seg in segments).strip()
             cpu_ms = int((time.process_time() - started) * 1000)
             emit({"event": "result", "text": text, "cpu_ms": cpu_ms})
         except Exception as exc:
