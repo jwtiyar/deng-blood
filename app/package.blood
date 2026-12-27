@@ -3,8 +3,8 @@ Package {
     entry: "deng_blood.main"
     test_caps: [.Clock, .Env, .Fs, .Stdio]
     deps: [
-        Dep { name: "ui", source: .Path { path: "../vendor/ui" }, allow_ffi: true },
-        Dep { name: "ui.tokens", source: .Path { path: "../vendor/ui.tokens" } },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.tokens", source: .Blood },
         Dep { name: "audio", source: .Blood, caps: [.Fs] },
     ]
     ffi: .Some { value: Ffi {

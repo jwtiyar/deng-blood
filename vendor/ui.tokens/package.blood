@@ -1,4 +1,0 @@
-Package {
-    name: "ui.tokens"
-    caps: []
-}

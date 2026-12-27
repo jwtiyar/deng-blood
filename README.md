@@ -1,6 +1,6 @@
 # deng-blood
 
-`deng-blood` is a Linux desktop dictation app for Sorani Kurdish (`ckb`) written in Blood `0.0.22`. It uses Blood's GPU-accelerated `pkg/ui` (wgpu on Vulkan, Wayland or X11, HarfBuzz, and FreeType) and PortAudio, with an offline `faster-whisper` JSONL worker.
+`deng-blood` is a Linux desktop dictation app for Sorani Kurdish (`ckb`) written in Blood `0.0.25`. It uses Blood's GPU-accelerated `pkg/ui` (wgpu on Vulkan, Wayland or X11, HarfBuzz, and FreeType) and PortAudio, with an offline `faster-whisper` JSONL worker.
 
 This is a standalone sibling project. The Qt 6 app at `../deng` is unchanged.
 
@@ -18,7 +18,7 @@ This is a standalone sibling project. The Qt 6 app at `../deng` is unchanged.
 
 ## Prerequisites on Linux
 
-- Blood `0.0.22` at `~/.blood/bin/blood` and Clang 16 or newer (tested with `23.1.5`).
+- Blood `0.0.25` at `~/.blood/bin/blood` and Clang 16 or newer (tested with `23.1.5`).
 - `wgpu-native` `v29.0.1.1` installed in `/usr/local/include/webgpu/` and `/usr/local/lib/libwgpu_native.so`.
 - System libraries `wayland-client`, `xkbcommon`, `xcb`, `xcb-randr`, `harfbuzz`, `fontconfig`, `freetype2`, and `portaudio`.
 - Fonts `Geist`, `Geist Mono`, and `Noto Naskh Arabic` installed via fontconfig.
@@ -105,12 +105,6 @@ An AppImage built on a host with a newer `glibc`, such as Arch Linux, requires t
 | `Ctrl+K` | Open command palette |
 | `Esc` | Close palette or cancel clear |
 
-## Temporary workaround in `vendor/ui*`
-
-Blood `0.0.22` external C builds pass `-fno-gnu-inline-asm`, which rejects `UI_LINUX_DEP_LIB`'s `__asm__(".section .deplibs,...")` in `pkg/ui/linux/ui_linux.h` (upstream [`anomalyco/blood#229`](https://github.com/anomalyco/blood/issues/229)).
-
-Until a fixed Blood release ships, `vendor/ui` patches `UI_LINUX_DEP_LIB` under Clang to use `_Pragma("comment(lib, name)")`. The five `ui.*` subpackages (`ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`) are vendored alongside it as workspace members to avoid Blood's `ui.*` namespace collision rule.
-
 ## License
 
-Code authored in this repository is licensed under [MIT](LICENSE), copyright 2026 Jutyar Ali Nariman. Vendored packages under `vendor/` and bundled fonts keep their upstream licenses.
+Code authored in this repository is licensed under [MIT](LICENSE), copyright 2026 Jutyar Ali Nariman. Bundled fonts keep their upstream licenses.

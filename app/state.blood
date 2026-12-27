@@ -11,7 +11,6 @@ pub enum AppPhase {
     Error
 }
 
-@derive(Eq)
 pub enum Msg {
     RecordToggle
     Replay
@@ -26,6 +25,7 @@ pub enum Msg {
     PaletteQuery { text: str }
     PaletteRun { action: str }
     EditText { text: str }
+    EditChange { change: ui.FieldChange }
     PollTick
     Quit
 }
@@ -43,6 +43,7 @@ pub struct DengState {
     pub hotwords: bool = false
     pub raw_text: str = ""
     pub corrected_text: str = ""
+    pub edit_field: ui.TextField = ui.TextField {}
     pub saved: bool = false
     pub saved_path: str = ""
     pub notice: str = "Loading model…"
@@ -139,6 +140,7 @@ pub fn apply_action(
             } else {
                 s.raw_text = ""
                 s.corrected_text = ""
+                s.edit_field.set("")
                 s.saved = false
                 s.saved_path = ""
                 s.has_cpu = false
@@ -194,6 +196,7 @@ pub fn apply_action(
             s.phase = .Idle
             s.raw_text = ""
             s.corrected_text = ""
+            s.edit_field.set("")
             s.saved = false
             s.saved_path = ""
             s.has_cpu = false
@@ -233,8 +236,18 @@ pub fn apply_action(
         }
         .EditText { text } => {
             if s.phase is .Review {
-                s.corrected_text = move text
+                s.edit_field.set(text)
+                s.corrected_text = s.edit_field.value.clone()
                 s.error = ""
+            }
+        }
+        .EditChange { change } => {
+            if s.phase is .Review {
+                let action = s.edit_field.apply_change(change)
+                if action is .Changed {
+                    s.corrected_text = s.edit_field.value.clone()
+                    s.error = ""
+                }
             }
         }
         .PollTick => {
@@ -270,6 +283,7 @@ pub fn apply_action(
                     s.take_id += 1
                     s.raw_text = cleaned.clone()
                     s.corrected_text = cleaned.clone()
+                    s.edit_field.set(cleaned)
                     s.pending_copy = cleaned
                     s.copy_seq += 1
                     s.phase = .Review

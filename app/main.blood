@@ -142,9 +142,16 @@ priv fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
     let _ = sh.font(FACE_ARABIC, "Noto Naskh Arabic", 0u8)
 }
 
+priv fn layout_edit_field(mut s: DengState, host: u64, vp_w: f32) needs { ui.WindowHost } {
+    if !(s.phase is .Review) { return }
+    let est = (vp_w - 312.0) * 0.5 - 56.0
+    let field_w = if est > 200.0 { est } else { 200.0 }
+    s.edit_field.layout(host, ui.FieldFont { size: 17.0, face: FACE_ARABIC }, field_w)
+}
+
 priv fn make_demo_state(kind: str) -> DengState {
     if kind == "review" {
-        DengState {
+        let s = DengState {
             phase: .Review
             model_name: "ct2-ckb"
             take_id: 1u64
@@ -156,6 +163,8 @@ priv fn make_demo_state(kind: str) -> DengState {
             corrected_text: "دەباشە بڕۆ برا"
             notice: "Copied to clipboard"
         }
+        s.edit_field.set("دەباشە بڕۆ برا")
+        s
     } else {
         DengState {
             phase: .Idle
@@ -177,6 +186,7 @@ priv fn run_headless_render(out_path: str, demo_kind: str) -> u8 needs { ui.Wind
     let w = ui.Scene.new<Msg>(1040.0, 760.0)
     // Render two frames so host text measurements settle before saving PNG.
     for _ in 0..2u64 {
+        layout_edit_field(mut state, sh.host_handle(), 1040.0)
         let kind = w.step_host_with(state, mut sh, draw_deng)
         let _ = sh.present_offscreen(mut w, kind, w.wants_frame())
     }
@@ -237,8 +247,19 @@ priv fn on_host(mut h: HostState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.
         .EditText { .. } => {
             if h.app.phase is .Review {
                 let .EditText { text } = move msg else { return move cmds }
-                h.app.corrected_text = move text
+                h.app.edit_field.set(text)
+                h.app.corrected_text = h.app.edit_field.value.clone()
                 h.app.error = ""
+            }
+        }
+        .EditChange { .. } => {
+            if h.app.phase is .Review {
+                let .EditChange { change } = move msg else { return move cmds }
+                let action = h.app.edit_field.apply_change(change)
+                if action is .Changed {
+                    h.app.corrected_text = h.app.edit_field.value.clone()
+                    h.app.error = ""
+                }
             }
         }
         .PaletteQuery { .. } => {
@@ -325,6 +346,7 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { AudioIO, Asr
     let last_copy_seq: u64 = 0
 
     while !host.app.quit_requested {
+        layout_edit_field(mut host.app, sh.host_handle(), 1040.0)
         let kind = w.step_host_with(host, mut sh, draw_host)
         let active = w.wants_frame()
         if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || active {

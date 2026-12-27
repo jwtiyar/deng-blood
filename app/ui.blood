@@ -648,12 +648,12 @@ priv fn draw_review_stage(s: DengState, mut v: ui.View<Msg>) {
                 v.scroll("edit_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     v.text_box("edit_val", s.corrected_text, .Fill, .Hug, edit_preview_st)
                 }
-                v.field(
+                v.text_field(
                     "edit_input",
                     "Edit corrected Sorani text",
-                    s.corrected_text,
+                    s.edit_field,
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 46.0 }, style: field_st },
-                ) { move text => Msg.EditText { text } }
+                ) { move change => Msg.EditChange { change } }
             }
         }
         v.col("diff_strip", ui.Box { h: .Hug, gap: 8.0, style: diff_card_st }) { mut v =>
