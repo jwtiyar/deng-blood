@@ -508,6 +508,7 @@ static void *asr_reader_main(void *arg) {
 }
 
 void deng_asr_close(void) {
+    signal(SIGPIPE, SIG_IGN);
     pthread_t th;
     bool join = false;
     pid_t pid = -1;
@@ -528,9 +529,11 @@ void deng_asr_close(void) {
     pthread_mutex_unlock(&g_asr_mu);
 
     if (in_fd >= 0) {
-        const char *quit_msg = "{\"cmd\":\"quit\"}\n";
-        ssize_t ignored = write(in_fd, quit_msg, strlen(quit_msg));
-        (void)ignored;
+        if (pid > 0 && waitpid(pid, NULL, WNOHANG) == 0) {
+            const char *quit_msg = "{\"cmd\":\"quit\"}\n";
+            ssize_t ignored = write(in_fd, quit_msg, strlen(quit_msg));
+            (void)ignored;
+        }
         close(in_fd);
     }
     if (join) {
@@ -561,6 +564,7 @@ int32_t deng_asr_start(
     const uint8_t *tok_ptr, size_t tok_len
 ) {
     deng_asr_close();
+    signal(SIGPIPE, SIG_IGN);
 
     char *py = dup_slice(py_ptr, py_len);
     char *worker = dup_slice(worker_ptr, worker_len);
