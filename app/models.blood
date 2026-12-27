@@ -199,8 +199,8 @@ pub fn import_model(src_path: str, models_dir: str) -> ModelEntry needs { std.sy
         std.sys.Fs.make_dir_all(dest) catch { std.sys.IoError { .. } => {
             fail ModelError.Invalid { detail: "Could not create destination folder: ${dest}" }
         } }
-        let names: [str; 4] = ["config.json", "model.bin", "vocabulary.json", "tokenizer.json"]
-        for i in 0..4u64 {
+        let names: [str; 5] = ["config.json", "model.bin", "vocabulary.json", "tokenizer.json", "preprocessor_config.json"]
+        for i in 0..5u64 {
             let fn_name = names[i]
             let src_file = std.path.join(clean_src, fn_name)
             if check_regular_file(src_file).is_some() {
