@@ -62,6 +62,14 @@ def validate_gguf(model_path: Path) -> Path:
     return resolved
 
 
+def extract_transcript_text(stdout: str) -> str:
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("text:"):
+            return stripped[5:].strip()
+    return stdout.strip()
+
+
 def write_pcm16_wav(path: Path, audio, sample_rate: int = 16000) -> None:
     import numpy as np
 
@@ -207,7 +215,7 @@ def main() -> int:
                     detail = (proc.stderr or proc.stdout).strip().splitlines()
                     msg = detail[-1] if detail else f"exit code {proc.returncode}"
                     raise RuntimeError(f"transcribe-cli failed: {msg}")
-                text = proc.stdout.strip()
+                text = extract_transcript_text(proc.stdout)
             else:
                 kwargs = {
                     "language": "fa",
