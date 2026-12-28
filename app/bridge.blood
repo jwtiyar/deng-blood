@@ -32,6 +32,7 @@ extern service NativeC {
     fn deng_asr_copy_model(mut out: [u8]) -> u64 = "deng_asr_copy_model"
     fn deng_asr_copy_error(mut out: [u8]) -> u64 = "deng_asr_copy_error"
     fn deng_asr_close() = "deng_asr_close"
+    fn deng_pick_model_path(dir_mode: i32, mut out: [u8]) -> i64 = "deng_pick_model_path"
 }
 
 pub enum BridgeError {
@@ -64,6 +65,17 @@ pub service Asr {
 priv fn bytes_to_str_lossy(raw: [u8], n: u64) -> str {
     let slice: [u8] = raw[0..n]
     std.text.from_utf8_slice(slice) catch { std.Malformed { .. } => "[invalid utf-8]" }
+}
+
+pub fn pick_model_path(dir_mode: bool) -> Option<str> needs { NativeC } {
+    let raw: buf<u8> = std.buf.filled<u8>(4096u64, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut raw, 0u64, 4096u64)
+        NativeC.deng_pick_model_path(if dir_mode { 1 } else { 0 }, mut dst)
+    }
+    if got <= 0 { return .None }
+    let view_bytes: [u8] = std.buf.slice_u8(raw, 0u64, got.to_u64())
+    .Some(bytes_to_str_lossy(view_bytes, got.to_u64()))
 }
 
 pub layer LiveAudio: AudioIO needs { NativeC } {

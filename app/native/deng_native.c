@@ -794,3 +794,76 @@ uint64_t deng_asr_copy_error(uint8_t *out, size_t cap) {
     pthread_mutex_unlock(&g_asr_mu);
     return (uint64_t)len;
 }
+
+// Opens a native Linux file/folder chooser via zenity (no shell).
+// dir_mode=0 picks a .gguf file; dir_mode=1 picks a CTranslate2 directory.
+// Returns path byte length (>0), 0 if cancelled, or -1 if dialog failed/unavailable.
+int64_t deng_pick_model_path(int32_t dir_mode, uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        if (dir_mode) {
+            char *argv[] = {
+                "zenity",
+                "--file-selection",
+                "--directory",
+                "--title=Select CTranslate2 Model Folder",
+                NULL,
+            };
+            execvp("zenity", argv);
+        } else {
+            char *argv[] = {
+                "zenity",
+                "--file-selection",
+                "--title=Select GGUF Model File",
+                "--file-filter=GGUF models (*.gguf) | *.gguf *.GGUF",
+                "--file-filter=All files | *",
+                NULL,
+            };
+            execvp("zenity", argv);
+        }
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    size_t total = 0;
+    while (total < cap) {
+        ssize_t r = read(pfd[0], out + total, cap - total);
+        if (r > 0) {
+            total += (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(pfd[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(status)) return -1;
+    int code = WEXITSTATUS(status);
+    if (code == 127) return -1;
+    if (code != 0) return 0; // cancelled
+
+    while (total > 0 && (out[total - 1] == '\n' || out[total - 1] == '\r')) {
+        total--;
+    }
+    return (int64_t)total;
+}

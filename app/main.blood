@@ -302,7 +302,7 @@ priv fn on_host(mut h: HostState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.
     move cmds
 }
 
-priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { AudioIO, Asr, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, AudioIO, Asr, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let asr_root = resolve_asr_root(opts.asr_root, project_root)
     let data_dir = resolve_data_dir(opts.data_dir)
     let models_dir = std.path.normalize(std.path.join(data_dir, "../models"))
@@ -394,8 +394,53 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { AudioIO, Asr
             let queued = std.mem.replace(mut host.inbox, [])
             for msg in move queued {
                 match msg {
+                    .ModelsBrowseGguf => {
+                        match pick_model_path(false) {
+                            .Some(picked) => {
+                                host.app.models_path_input = picked.clone()
+                                let imported = import_model(picked, host.app.models_dir) catch { e => {
+                                    host.app.models_status = match e {
+                                        ModelError.NotFound { detail } => detail
+                                        ModelError.Invalid { detail } => detail
+                                    }
+                                    continue
+                                } }
+                                host.app.models_status = "Imported ${imported.name}."
+                                host.app.models_path_input = ""
+                                host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .ModelsBrowseCt2 => {
+                        match pick_model_path(true) {
+                            .Some(picked) => {
+                                host.app.models_path_input = picked.clone()
+                                let imported = import_model(picked, host.app.models_dir) catch { e => {
+                                    host.app.models_status = match e {
+                                        ModelError.NotFound { detail } => detail
+                                        ModelError.Invalid { detail } => detail
+                                    }
+                                    continue
+                                } }
+                                host.app.models_status = "Imported ${imported.name}."
+                                host.app.models_path_input = ""
+                                host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
+                            }
+                            .None => {}
+                        }
+                    }
                     .ModelsImport => {
-                        let imported = import_model(host.app.models_path_input, host.app.models_dir) catch { e => {
+                        let target_path = host.app.models_path_input.trim()
+                        let resolved = if target_path.is_empty() {
+                            match pick_model_path(false) {
+                                .Some(picked) => picked
+                                .None => { continue }
+                            }
+                        } else {
+                            target_path
+                        }
+                        let imported = import_model(resolved, host.app.models_dir) catch { e => {
                             host.app.models_status = match e {
                                 ModelError.NotFound { detail } => detail
                                 ModelError.Invalid { detail } => detail

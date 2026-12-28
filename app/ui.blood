@@ -530,6 +530,59 @@ priv fn draw_stage_idle(s: DengState, mut v: ui.View<Msg>) {
     }
 }
 
+// Count Unicode codepoints (UTF-8 leading bytes) so Arabic/Sorani words wrap accurately.
+priv fn utf8_char_count(s: str) -> u64 {
+    let bytes = std.bytes.of_str(s).view_of()
+    let n: u64 = 0u64
+    for i in 0..bytes.len() {
+        // Skip UTF-8 continuation bytes (0b10xxxxxx).
+        if (bytes[i] & 0xC0u8) != 0x80u8 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+// Wrap RTL text in logical word order BEFORE Blood's BiDi layout runs per line,
+// avoiding reversed multi-line order where the start of a sentence drops to line 2.
+priv fn wrap_rtl_lines(text: str, max_chars: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let paras = text.split("\n")
+    for p in paras {
+        let words = p.trim().split(" ")
+        let cur = ""
+        let cur_len: u64 = 0u64
+        for w in words {
+            if w.is_empty() { continue }
+            let wl = utf8_char_count(w)
+            if cur.is_empty() {
+                cur = w.clone()
+                cur_len = wl
+            } else if cur_len + 1u64 + wl <= max_chars {
+                cur = "${cur} ${w}"
+                cur_len += 1u64 + wl
+            } else {
+                lines.push(move cur)
+                cur = w.clone()
+                cur_len = wl
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(move cur)
+        }
+    }
+    move lines
+}
+
+priv fn draw_rtl_wrapped(mut v: ui.View<Msg>, prefix: str, text: str, max_chars: u64, st: ui.StyleId) {
+    let lines = wrap_rtl_lines(text, max_chars)
+    v.col("${prefix}_col", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: ui.Align.End }) { mut v =>
+        for i in 0..lines.len() {
+            v.text("${prefix}_${i}", lines[i], st)
+        }
+    }
+}
+
 priv fn draw_review_stage(s: DengState, mut v: ui.View<Msg>) {
     let pane_st = v.style(ui.Style {
         bg: .Some(c_card())
@@ -636,7 +689,7 @@ priv fn draw_review_stage(s: DengState, mut v: ui.View<Msg>) {
                     v.text("raw_ro", "READ ONLY", diff_none_st)
                 }
                 v.scroll("raw_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    v.text_box("raw_val", s.raw_text, .Fill, .Hug, raw_text_st)
+                    draw_rtl_wrapped(mut v, "raw_val", s.raw_text, 36u64, raw_text_st)
                 }
             }
             v.col("edit_pane", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: pane_edit_st }) { mut v =>
@@ -647,7 +700,7 @@ priv fn draw_review_stage(s: DengState, mut v: ui.View<Msg>) {
                     }
                 }
                 v.scroll("edit_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    v.text_box("edit_val", s.corrected_text, .Fill, .Hug, edit_preview_st)
+                    draw_rtl_wrapped(mut v, "edit_val", s.corrected_text, 36u64, edit_preview_st)
                 }
                 v.text_field(
                     "edit_input",
@@ -839,7 +892,7 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
             }
             v.text_box(
                 "mod_hint",
-                "Paste a CTranslate2 folder path (config.json, model.bin, vocabulary.json) or a transcribe.cpp .gguf file path. Legacy whisper.cpp .bin files are not supported.",
+                "Pick a .gguf file or CTranslate2 folder (config.json, model.bin, vocabulary.json), or paste a path below.",
                 .Fill,
                 .Hug,
                 body_st,
@@ -879,6 +932,8 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
                     s.models_path_input,
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st },
                 ) { move text => Msg.ModelsPathInput { text } }
+                v.button_box("mod_browse_gguf", ".gguf", .Hug, .Fixed { pt: 36.0 }, use_st, .ModelsBrowseGguf)
+                v.button_box("mod_browse_ct2", "CT2", .Hug, .Fixed { pt: 36.0 }, use_st, .ModelsBrowseCt2)
                 v.button_box("mod_import_btn", "Import", .Hug, .Fixed { pt: 36.0 }, import_st, .ModelsImport)
             }
             if !s.models_status.is_empty() {
