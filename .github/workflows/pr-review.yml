@@ -49,12 +49,13 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
 
-          git fetch --no-tags origin "${BASE_REF}" || true
-          git diff "origin/${BASE_REF}...${HEAD_SHA}" > /tmp/changes.patch
+          git fetch --no-tags origin "${BASE_SHA}"
+          git diff "${BASE_SHA}...${HEAD_SHA}" > /tmp/changes.patch
 
           if [[ ! -s /tmp/changes.patch ]]; then
             echo "No code changes to review; skipping." | tee -a "$GITHUB_STEP_SUMMARY"

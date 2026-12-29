@@ -35,10 +35,17 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: |
-          if ! grep -Fq "\"${VERSION}\"" app/state.blood; then
-            echo "::error::app_version() in app/state.blood does not match tag ${VERSION}"
-            exit 1
-          fi
+          python3 -c '
+          import os, re, sys
+          src = open("app/state.blood", encoding="utf-8").read()
+          m = re.search(r"pub\s+fn\s+app_version\s*\(\s*\)\s*->\s*str\s*\{\s*\"([^\"]+)\"\s*\}", src)
+          expected = os.environ["VERSION"]
+          if not m:
+              sys.exit("::error::Could not parse app_version() return literal in app/state.blood")
+          if m.group(1) != expected:
+              sys.exit(f"::error::app_version() returns {m.group(1)!r}, expected tag {expected!r}")
+          print(f"Verified app_version() == {expected}")
+          '
 
       - name: Install system dependencies
         run: |
