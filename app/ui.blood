@@ -493,7 +493,7 @@ priv fn draw_stage_idle(s: DengState, mut v: ui.View<Msg>) {
         .Review => ""
     }
     let sub = match s.phase {
-        .Loading => "Loading CTranslate2 weights from kurdish-asr in offline mode."
+        .Loading => "Loading model weights in offline mode."
         .Idle => "Press Record or Ctrl+Shift+Space to capture up to 30 seconds of speech."
         .Recording => "Press Stop when finished. Short pauses are handled automatically by VAD."
         .Transcribing => "Applying Sorani Kurdish Unicode normalization and developer-term cleanup."

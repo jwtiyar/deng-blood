@@ -62,7 +62,7 @@ priv fn resolve_project_root() -> str needs { std.sys.Env, std.sys.Fs } {
     if file_exists("../worker/asr-worker/asr-worker") || file_exists("../worker/asr_worker.py") {
         return ".."
     }
-    "/home/jwty/My-projects-Vibe/deng-blood"
+    "."
 }
 
 priv fn has_valid_checkpoint(dir: str) -> bool needs { std.sys.Fs } {
@@ -91,9 +91,7 @@ priv fn resolve_asr_root(explicit: str, project_root: str) -> str needs { std.sy
     if has_valid_checkpoint(bundled) { return bundled }
     let sibling = std.path.normalize(std.path.join(project_root, "../kurdish-asr"))
     if has_valid_checkpoint(sibling) { return sibling }
-    let fallback_repo = "/home/jwty/My-projects-Vibe/kurdish-asr"
-    if has_valid_checkpoint(fallback_repo) { return fallback_repo }
-    if !home_models.is_empty() { home_models } else { fallback_repo }
+    if !home_models.is_empty() { home_models } else { bundled }
 }
 
 priv fn resolve_data_dir(explicit: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
