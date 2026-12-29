@@ -831,8 +831,8 @@ int64_t deng_pick_model_path(int32_t dir_mode, uint8_t *out, size_t cap) {
             char *argv[] = {
                 "zenity",
                 "--file-selection",
-                "--title=Select GGUF Model File",
-                "--file-filter=GGUF models (*.gguf) | *.gguf *.GGUF",
+                "--title=Select Model (.gguf or CT2 model.bin)",
+                "--file-filter=Models (*.gguf, model.bin) | *.gguf *.GGUF model.bin",
                 "--file-filter=All files | *",
                 NULL,
             };
@@ -864,6 +864,10 @@ int64_t deng_pick_model_path(int32_t dir_mode, uint8_t *out, size_t cap) {
 
     while (total > 0 && (out[total - 1] == '\n' || out[total - 1] == '\r')) {
         total--;
+    }
+    // If the user picked a CTranslate2 folder's model.bin, return its parent directory.
+    if (!dir_mode && total > 10 && memcmp(out + total - 10, "/model.bin", 10) == 0) {
+        total -= 10;
     }
     return (int64_t)total;
 }

@@ -932,8 +932,6 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
                     s.models_path_input,
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st },
                 ) { move text => Msg.ModelsPathInput { text } }
-                v.button_box("mod_browse_gguf", ".gguf", .Hug, .Fixed { pt: 36.0 }, use_st, .ModelsBrowseGguf)
-                v.button_box("mod_browse_ct2", "CT2", .Hug, .Fixed { pt: 36.0 }, use_st, .ModelsBrowseCt2)
                 v.button_box("mod_import_btn", "Import", .Hug, .Fixed { pt: 36.0 }, import_st, .ModelsImport)
             }
             if !s.models_status.is_empty() {
