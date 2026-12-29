@@ -64,7 +64,7 @@ blood build deng_blood.main -o deng-blood
 ./scripts/run.sh
 
 # Run the offline ASR worker smoke test
-./deng-blood --smoke-test --asr-root /home/jwty/My-projects-Vibe/kurdish-asr
+./deng-blood --smoke-test --asr-root /path/to/kurdish-asr
 
 # Render headless GPU screenshots for idle or review state
 ./deng-blood --headless-render /tmp/deng-blood-idle.png --demo-state idle
@@ -89,7 +89,7 @@ By default the AppImage loads the `ct2-ckb*` model externally. Pass `--with-mode
 3. `$XDG_DATA_HOME/deng/models` if it contains a valid `ct2-ckb*` checkpoint.
 4. `~/.local/share/deng/models` if it contains a valid `ct2-ckb*` checkpoint.
 5. `<app_root>/models` if bundled with `--with-model`.
-6. `../kurdish-asr` or `/home/jwty/My-projects-Vibe/kurdish-asr`.
+6. `../kurdish-asr`.
 
 An AppImage built on a host with a newer `glibc`, such as Arch Linux, requires that `glibc` version or newer on target systems. For wider Ubuntu, Debian, or Fedora compatibility, build the AppImage on an older base image such as `ubuntu-22.04`.
 
