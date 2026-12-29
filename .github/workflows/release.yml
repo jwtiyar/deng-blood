@@ -55,7 +55,7 @@ jobs:
               src,
           )
           matches = re.findall(
-              r'(?m)^pub\s+fn\s+app_version\s*\(\s*\)\s*->\s*str\s*\{\s*(?:return\s+)?(__STR_\d+__|[A-Za-z_][A-Za-z0-9_]*)\s*;?\s*\}',
+              r'(?m)^[ \t]*pub\s+fn\s+app_version\s*\(\s*\)\s*->\s*str\s*\{\s*(?:return\s+)?(__STR_\d+__|[A-Za-z_][A-Za-z0-9_]*)\s*;?\s*\}',
               cleaned,
           )
           expected = os.environ["VERSION"]
@@ -68,7 +68,7 @@ jobs:
               actual = strings[int(ret[6:-2])]
           else:
               const_matches = re.findall(
-                  rf'(?m)^(?:pub\s+)?const\s+{re.escape(ret)}\s*(?::\s*str\s*)?=\s*(__STR_\d+__)',
+                  rf'(?m)^[ \t]*(?:pub\s+)?const\s+{re.escape(ret)}\s*(?::\s*str\s*)?=\s*(__STR_\d+__)',
                   cleaned,
               )
               if len(const_matches) != 1:
