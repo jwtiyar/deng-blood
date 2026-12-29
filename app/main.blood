@@ -268,6 +268,19 @@ priv fn on_host(mut h: HostState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.
             let .ModelsPathInput { text } = move msg else { return move cmds }
             h.app.models_path_input = move text
         }
+        .SettingsPathInput { .. } => {
+            let .SettingsPathInput { text } = move msg else { return move cmds }
+            h.app.settings_path_input = move text
+        }
+        .OpenSettings => {
+            h.app.settings_open = true
+            h.app.settings_path_input = h.app.data_dir.clone()
+            h.app.settings_status = ""
+        }
+        .CloseSettings => {
+            h.app.settings_open = false
+            h.app.settings_status = ""
+        }
         .OpenModels => {
             h.app.models_open = true
             h.app.models_status = ""
@@ -302,10 +315,17 @@ priv fn on_host(mut h: HostState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.
 
 priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, AudioIO, Asr, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let asr_root = resolve_asr_root(opts.asr_root, project_root)
-    let data_dir = resolve_data_dir(opts.data_dir)
-    let models_dir = std.path.normalize(std.path.join(data_dir, "../models"))
+    let default_data_dir = resolve_data_dir(opts.data_dir)
+    let config_dir = std.path.normalize(std.path.join(default_data_dir, ".."))
+    let data_dir = if opts.data_dir.is_empty() {
+        load_sample_dir_setting(config_dir) ?? default_data_dir.clone()
+    } else {
+        default_data_dir.clone()
+    }
+    let models_dir = std.path.normalize(std.path.join(config_dir, "models"))
     let saved_explicit: Option<str> = if opts.model_dir.is_empty() {
-        load_active_model_path(data_dir)
+        let primary = load_active_model_path(config_dir)
+        if primary is .Some(_) { primary } else { load_active_model_path(default_data_dir) }
     } else {
         .Some(opts.model_dir.clone())
     }
@@ -314,6 +334,8 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
     let host = HostState {
         app: DengState {
             phase: .Loading
+            config_dir: config_dir.clone()
+            default_data_dir: default_data_dir.clone()
             data_dir: data_dir.clone()
             models_dir: models_dir.clone()
             asr_root: asr_root.clone()
@@ -396,6 +418,49 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
             let queued = std.mem.replace(mut host.inbox, [])
             for msg in move queued {
                 match msg {
+                    .SettingsBrowseFolder => {
+                        let rc = pick_model_start(true)
+                        if rc < 0 {
+                            host.app.settings_status = "Could not open folder picker (is zenity installed?)."
+                        }
+                    }
+                    .SettingsResetDir => {
+                        host.app.settings_path_input = host.app.default_data_dir.clone()
+                        host.app.settings_status = ""
+                    }
+                    .SettingsSave => {
+                        let raw = host.app.settings_path_input.trim()
+                        let validated_res: Result<str, SettingsError> = try { Result.Ok(validate_sample_dir(raw)?) } catch { e => Result.Err(e) }
+                        match validated_res {
+                            .Ok(validated) => {
+                                let save_res: Result<(), SettingsError> = if validated == host.app.default_data_dir {
+                                    try { Result.Ok(clear_sample_dir_setting(host.app.config_dir)?) } catch { e => Result.Err(e) }
+                                } else {
+                                    try { Result.Ok(save_sample_dir_setting(host.app.config_dir, validated.clone())?) } catch { e => Result.Err(e) }
+                                }
+                                match save_res {
+                                    .Ok(_) => {
+                                        host.app.data_dir = validated.clone()
+                                        host.app.notice = "Sample folder updated"
+                                        host.app.settings_open = false
+                                        host.app.settings_status = ""
+                                    }
+                                    .Err(e) => {
+                                        host.app.settings_status = match e {
+                                            SettingsError.Invalid { detail } => detail
+                                            SettingsError.Io { detail } => detail
+                                        }
+                                    }
+                                }
+                            }
+                            .Err(e) => {
+                                host.app.settings_status = match e {
+                                    SettingsError.Invalid { detail } => detail
+                                    SettingsError.Io { detail } => detail
+                                }
+                            }
+                        }
+                    }
                     .OpenModels => {
                         host.app.models_open = true
                         host.app.models_status = ""
@@ -457,7 +522,7 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
                                 } else {
                                     host.app.model_name = ckpt.name.clone()
                                     host.app.active_model_path = ckpt.path.clone()
-                                    save_active_model_path(host.app.data_dir, ckpt.path)
+                                    save_active_model_path(host.app.config_dir, ckpt.path)
                                     host.app.phase = .Loading
                                     host.app.notice = "Loading model…"
                                     host.app.error = ""
@@ -483,17 +548,22 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
             let picked_opt = pick_model_take()
             match picked_opt {
                 .Some(picked) => {
-                    let imported_res: Result<ModelEntry, ModelError> = try { Result.Ok(import_model(picked, host.app.models_dir)?) } catch { e => Result.Err(e) }
-                    match imported_res {
-                        .Ok(imported) => {
-                            host.app.models_status = "Imported ${imported.name}."
-                            host.app.models_path_input = ""
-                            host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
-                        }
-                        .Err(e) => {
-                            host.app.models_status = match e {
-                                ModelError.NotFound { detail } => detail
-                                ModelError.Invalid { detail } => detail
+                    if host.app.settings_open {
+                        host.app.settings_path_input = picked
+                        host.app.settings_status = ""
+                    } else {
+                        let imported_res: Result<ModelEntry, ModelError> = try { Result.Ok(import_model(picked, host.app.models_dir)?) } catch { e => Result.Err(e) }
+                        match imported_res {
+                            .Ok(imported) => {
+                                host.app.models_status = "Imported ${imported.name}."
+                                host.app.models_path_input = ""
+                                host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
+                            }
+                            .Err(e) => {
+                                host.app.models_status = match e {
+                                    ModelError.NotFound { detail } => detail
+                                    ModelError.Invalid { detail } => detail
+                                }
                             }
                         }
                     }

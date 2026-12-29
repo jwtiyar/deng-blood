@@ -1,0 +1,99 @@
+/// Local per-user settings persistence for deng-blood (settings.txt).
+namespace deng_blood
+
+pub enum SettingsError {
+    Invalid { detail: str }
+    Io { detail: str }
+}
+
+pub fn settings_file_path(config_dir: str) -> str {
+    std.path.join(config_dir, "settings.txt")
+}
+
+pub fn load_sample_dir_setting(config_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let path = settings_file_path(config_dir)
+    if !(std.sys.Fs.exists(path) catch { _ => false }) {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => { return .None } }
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("sample_dir=") {
+            let val = trimmed["sample_dir=".len()..trimmed.len()].trim()
+            if !val.is_empty() {
+                return .Some(val)
+            }
+        }
+    }
+    .None
+}
+
+pub fn validate_sample_dir(raw: str) -> str needs { std.sys.Fs } fails { SettingsError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail SettingsError.Invalid { detail: "Sample clips folder cannot be empty." }
+    }
+    let normalized = std.path.normalize(trimmed)
+    let mk = try std.sys.Fs.make_dir_all(normalized)
+    if mk is .Err(e) {
+        fail SettingsError.Io { detail: "Cannot create folder ${normalized}: ${e}" }
+    }
+    let st = std.sys.Fs.stat(normalized) catch { std.sys.IoError { .. } => {
+        fail SettingsError.Invalid { detail: "Cannot inspect folder: ${normalized}" }
+    } }
+    if !(st.kind is .Dir) {
+        fail SettingsError.Invalid { detail: "Not a directory: ${normalized}" }
+    }
+    normalized
+}
+
+pub fn save_sample_dir_setting(config_dir: str, sample_dir: str) needs { std.sys.Fs } fails { SettingsError } {
+    let mk = try std.sys.Fs.make_dir_all(config_dir)
+    if mk is .Err(e) {
+        fail SettingsError.Io { detail: "Cannot create config folder: ${e}" }
+    }
+    let body = "sample_dir=${sample_dir}\nshare_samples_opt_in=false\n"
+    let wr = try std.sys.write_text(settings_file_path(config_dir), body)
+    if wr is .Err(e) {
+        fail SettingsError.Io { detail: "Could not save settings: ${e}" }
+    }
+}
+
+pub fn clear_sample_dir_setting(config_dir: str) needs { std.sys.Fs } fails { SettingsError } {
+    let mk = try std.sys.Fs.make_dir_all(config_dir)
+    if mk is .Err(e) {
+        fail SettingsError.Io { detail: "Cannot create config folder: ${e}" }
+    }
+    let body = "share_samples_opt_in=false\n"
+    let wr = try std.sys.write_text(settings_file_path(config_dir), body)
+    if wr is .Err(e) {
+        fail SettingsError.Io { detail: "Could not save settings: ${e}" }
+    }
+}
+
+test "settings load, save, clear round-trip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-settings-")?
+        let cfg = tmp.path()
+        let custom = std.path.join(cfg, "clips-out")
+        let initial_none = load_sample_dir_setting(cfg) is .None
+        let round_trip_res: Result<bool, SettingsError> = try {
+            let validated = validate_sample_dir(custom)?
+            save_sample_dir_setting(cfg, validated)?
+            let saved = load_sample_dir_setting(cfg)
+            clear_sample_dir_setting(cfg)?
+            let cleared = load_sample_dir_setting(cfg)
+            Result.Ok(validated == custom && saved == .Some(custom) && (cleared is .None))
+        } catch { e => Result.Err(e) }
+        tmp.close()?
+        assert initial_none
+        assert round_trip_res is .Ok(true)
+    }
+}
+
+test "validate_sample_dir rejects empty path" {
+    provide { std.sys.Host } {
+        let res: Result<str, SettingsError> = try { Result.Ok(validate_sample_dir("   ")?) } catch { e => Result.Err(e) }
+        assert res is .Err(_)
+    }
+}

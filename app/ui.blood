@@ -305,6 +305,7 @@ priv fn draw_top_rail(s: DengState, mut v: ui.View<Msg>) {
                 v.text("model_badge", model_name, model_st)
             }
             v.button_box("models_btn", "Models", .Hug, .Hug, cmd_st, .OpenModels)
+            v.button_box("settings_btn", "Settings", .Hug, .Hug, cmd_st, .OpenSettings)
             v.button_box("cmd_btn", "Commands  Ctrl+K", .Hug, .Hug, cmd_st, .OpenPalette)
         }
     }
@@ -831,6 +832,7 @@ priv fn draw_palette_overlay(s: DengState, mut v: ui.View<Msg>) {
                 draw_palette_item(mut v, PaletteItem { key: "pi_hw", title: "Toggle English Dev Hotwords", shortcut: "Ctrl+Shift+H", action: "hotwords" }, !(s.phase is .Loading) && !(s.phase is .Recording) && !(s.phase is .Transcribing), s.palette_query)
                 draw_palette_item(mut v, PaletteItem { key: "pi_clr", title: "Clear Take", shortcut: "Ctrl+Shift+L", action: "clear" }, can_clear(s), s.palette_query)
                 draw_palette_item(mut v, PaletteItem { key: "pi_mod", title: "Manage Models (CT2 / GGUF)", shortcut: "", action: "models" }, !(s.phase is .Recording) && !(s.phase is .Transcribing), s.palette_query)
+                draw_palette_item(mut v, PaletteItem { key: "pi_set", title: "Settings (Sample Folder / Sharing)", shortcut: "", action: "settings" }, !(s.phase is .Recording) && !(s.phase is .Transcribing), s.palette_query)
             }
         }
     }
@@ -942,6 +944,116 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_settings_overlay(s: DengState, mut v: ui.View<Msg>) {
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(c_backdrop())
+        overlay: true
+        blocks_input: true
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(c_popover())
+        border_w: 1.0
+        border: .Some(c_border_hi())
+        radius: 14.0
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 24.0
+        shadow_dy: 10.0
+        shadow_alpha: 0.45
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(c_amber()), font: f_mono(11.0) })
+    let title_st = v.style(ui.Style { color: .Some(c_fg()), font: f_sans(13.0) })
+    let body_st = v.style(ui.Style { color: .Some(c_muted()), font: f_sans(12.0) })
+    let dim_st = v.style(ui.Style { color: .Some(c_dim()), font: f_mono(10.5) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 8.0
+        pad: ui.Insets.all(12.0)
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(c_raised())
+        border_w: 1.0
+        border: .Some(c_border())
+        corners: .Capsule
+        pad: ui.Insets.xy(8.0, 2.0)
+        color: .Some(c_dim())
+        font: f_mono(10.0)
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border_hi())
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 8.0)
+        color: .Some(c_fg())
+        font: f_mono(11.5)
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(c_raised())
+        hover_bg: .Some(c_border())
+        color: .Some(c_muted())
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: f_mono(11.0)
+    })
+    let sec_st = action_btn_style(mut v, true, false, false)
+    let pri_st = action_btn_style(mut v, true, true, false)
+
+    v.col("settings_overlay", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center, style: backdrop_st }) { mut v =>
+        v.col("settings_card", ui.Box { w: .Fixed { pt: 560.0 }, h: .Hug, gap: 10.0, style: panel_st }) { mut v =>
+            v.row("set_head", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                v.text("set_title", "SETTINGS", lbl_st)
+                v.button_box("set_close", "Esc", .Hug, .Hug, close_st, .CloseSettings)
+            }
+            v.text("set_folder_lbl", "Sample clips folder", title_st)
+            v.text_box(
+                "set_folder_hint",
+                "Where Save Sample writes WAV clips, raw predictions, and corrected transcripts. Models stay in Deng's app data directory.",
+                .Fill,
+                .Hug,
+                body_st,
+            )
+            v.row("set_path_row", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+                v.field(
+                    "set_path_input",
+                    s.default_data_dir,
+                    s.settings_path_input,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st },
+                ) { move text => Msg.SettingsPathInput { text } }
+                v.button_box("set_browse_btn", "Browse…", .Hug, .Fixed { pt: 36.0 }, sec_st, .SettingsBrowseFolder)
+            }
+            v.row("set_def_row", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                v.text_box("set_def_hint", "Default: ${s.default_data_dir}", .Fill, .Hug, dim_st)
+                v.button_box("set_reset_btn", "Reset", .Hug, .Fixed { pt: 28.0 }, sec_st, .SettingsResetDir)
+            }
+            v.col("set_share_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                v.row("set_share_head", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                    v.text("set_share_title", "Share saved samples for fine-tuning", title_st)
+                    v.row("set_share_badges", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: ui.Align.Center }) { mut v =>
+                        v.text_box("set_share_soon", "COMING SOON", .Hug, .Hug, pill_st)
+                        v.text_box("set_share_off", "OFF", .Hug, .Hug, pill_st)
+                    }
+                }
+                v.text_box(
+                    "set_share_body",
+                    "Uploads are not active yet. When this option launches in a future update, it stays off by default. If you turn it on, saved clips (WAV, raw prediction, and your correction) will be uploaded to the Deng server to improve Sorani Kurdish transcription. If left off, everything stays strictly on this device.",
+                    .Fill,
+                    .Hug,
+                    body_st,
+                )
+            }
+            if !s.settings_status.is_empty() {
+                v.text_box("set_status", s.settings_status, .Fill, .Hug, lbl_st)
+            }
+            v.row("set_actions", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.End }) { mut v =>
+                v.button_box("set_cancel_btn", "Cancel", .Hug, .Fixed { pt: 34.0 }, sec_st, .CloseSettings)
+                v.button_box("set_save_btn", "Save", .Hug, .Fixed { pt: 34.0 }, pri_st, .SettingsSave)
+            }
+        }
+    }
+}
+
 priv fn draw_clear_overlay(mut v: ui.View<Msg>) {
     let backdrop_st = v.style(ui.Style {
         bg: .Some(c_backdrop())
@@ -994,6 +1106,8 @@ pub fn draw_deng(s: DengState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .ClosePalette)
     } else if s.models_open {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModels)
+    } else if s.settings_open {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseSettings)
     } else if s.clear_open {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelClear)
     }
@@ -1019,6 +1133,9 @@ pub fn draw_deng(s: DengState, mut v: ui.View<Msg>) {
         if s.models_open {
             draw_models_overlay(s, mut v)
         }
+        if s.settings_open {
+            draw_settings_overlay(s, mut v)
+        }
         if s.clear_open {
             draw_clear_overlay(mut v)
         }
@@ -1033,6 +1150,12 @@ test "draws idle Take Sheet and opens command palette headlessly" {
     s.palette_open = true
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
     assert s.palette_open
+    s.palette_open = false
+    s.settings_open = true
+    s.default_data_dir = "/tmp/deng/my_data"
+    s.settings_path_input = "/tmp/deng/my_data"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
+    assert s.settings_open
 }
 
 test "draws review Take Sheet with Sorani Kurdish text and diff" {
