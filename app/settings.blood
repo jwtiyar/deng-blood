@@ -44,7 +44,16 @@ pub fn validate_sample_dir(raw: str) -> str needs { std.sys.Fs } fails { Setting
     if !(st.kind is .Dir) {
         fail SettingsError.Invalid { detail: "Not a directory: ${normalized}" }
     }
-    normalized
+    let resolved = std.path.resolve(normalized) catch { std.sys.IoError { .. } => {
+        fail SettingsError.Invalid { detail: "Cannot resolve folder path: ${normalized}" }
+    } }
+    let probe = std.path.join(resolved, ".deng_blood_write_probe")
+    let wr = try std.sys.write_text(probe, "")
+    if wr is .Err(e) {
+        fail SettingsError.Io { detail: "Sample clips folder is not writable: ${resolved}: ${e}" }
+    }
+    std.sys.Fs.remove(probe) ?? ()
+    resolved
 }
 
 pub fn save_sample_dir_setting(config_dir: str, sample_dir: str) needs { std.sys.Fs } fails { SettingsError } {
@@ -94,6 +103,35 @@ test "settings load, save, clear round-trip" {
 test "validate_sample_dir rejects empty path" {
     provide { std.sys.Host } {
         let res: Result<str, SettingsError> = try { Result.Ok(validate_sample_dir("   ")?) } catch { e => Result.Err(e) }
+        assert res is .Err(_)
+    }
+}
+
+test "validate_sample_dir returns an absolute canonical path for relative input" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-relative-settings-")?
+        defer tmp.close_quiet()
+        let cwd = std.path.resolve(".")?
+        let target = std.path.join(tmp.path(), "relative-clips")
+        let relative = std.path.relative(cwd, target)
+        let validated = validate_sample_dir(relative)?
+        assert std.path.is_abs(validated)
+        assert validated == target
+
+        let cfg = std.path.join(tmp.path(), "config")
+        save_sample_dir_setting(cfg, validated)?
+        let saved = load_sample_dir_setting(cfg)
+        assert saved is .Some(saved_path) && std.path.is_abs(saved_path) && saved_path == target
+    }
+}
+
+test "validate_sample_dir rejects a read-only directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-readonly-settings-")?
+        defer tmp.close_quiet()
+        let read_only = std.path.join(tmp.path(), "read-only")
+        std.sys.Fs.create_dir_mode(read_only, 365u32)?
+        let res: Result<str, SettingsError> = try { Result.Ok(validate_sample_dir(read_only)?) } catch { e => Result.Err(e) }
         assert res is .Err(_)
     }
 }
