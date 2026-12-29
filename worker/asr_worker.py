@@ -119,11 +119,33 @@ def load_whisper(checkpoint_path: Path, tokenizer_asset: Path):
             }
             files["tokenizer.json"] = payload
 
+        cpu_threads = min(8, os.cpu_count() or 1)
+        try:
+            import ctranslate2
+
+            has_cuda = ctranslate2.get_cuda_device_count() > 0
+        except Exception:
+            has_cuda = False
+
+        if has_cuda:
+            try:
+                return WhisperModel(
+                    str(checkpoint_path),
+                    device="cuda",
+                    compute_type="int8_float16",
+                    local_files_only=True,
+                    files=files,
+                )
+            except Exception:
+                for fh in (files or {}).values():
+                    if hasattr(fh, "seek"):
+                        fh.seek(0)
+
         return WhisperModel(
             str(checkpoint_path),
             device="cpu",
             compute_type="int8",
-            cpu_threads=min(8, os.cpu_count() or 1),
+            cpu_threads=cpu_threads,
             local_files_only=True,
             files=files,
         )
