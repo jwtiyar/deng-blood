@@ -298,6 +298,7 @@ priv fn draw_top_rail(s: DengState, mut v: ui.View<Msg>) {
             v.text("brand_en", "DENG", brand_en_st)
             v.text("brand_sep", "/", sep_st)
             v.text("brand_ckb", "دەنگ", brand_ckb_st)
+            v.text("brand_ver", app_version(), sep_st)
         }
         v.row("top_right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
             v.row("model_pill", ui.Box { w: .Hug, h: .Hug, style: model_box_st }) { mut v =>

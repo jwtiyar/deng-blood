@@ -1,6 +1,10 @@
 /// Pure Blood state machine and UI messages for deng-blood.
 namespace deng_blood
 
+pub fn app_version() -> str {
+    "v0.2.1"
+}
+
 @derive(Copy, Eq)
 pub enum AppPhase {
     Loading

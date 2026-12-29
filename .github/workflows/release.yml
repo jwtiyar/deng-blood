@@ -31,6 +31,58 @@ jobs:
           echo "ASSET=${ASSET}" >> "$GITHUB_ENV"
           echo "Building asset: ${ASSET}"
 
+      - name: Verify app_version matches release tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          src = open("app/state.blood", encoding="utf-8").read()
+          strings: list[str] = []
+
+          def _mask(m: re.Match[str]) -> str:
+              tok = m.group(0)
+              if tok.startswith('"'):
+                  idx = len(strings)
+                  strings.append(tok[1:-1])
+                  return f"__STR_{idx}__"
+              return " "
+
+          cleaned = re.sub(
+              r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/',
+              _mask,
+              src,
+          )
+          matches = re.findall(
+              r'(?m)^[ \t]*pub\s+fn\s+app_version\s*\(\s*\)\s*->\s*str\s*\{\s*(?:return\s+)?(__STR_\d+__|[A-Za-z_][A-Za-z0-9_]*)\s*;?\s*\}',
+              cleaned,
+          )
+          expected = os.environ["VERSION"]
+          if len(matches) != 1:
+              sys.exit(
+                  f"::error::Expected exactly 1 app_version() definition in app/state.blood, found {len(matches)}"
+              )
+          ret = matches[0]
+          if ret.startswith("__STR_"):
+              actual = strings[int(ret[6:-2])]
+          else:
+              const_matches = re.findall(
+                  rf'(?m)^[ \t]*(?:pub\s+)?const\s+{re.escape(ret)}\s*(?::\s*str\s*)?=\s*(__STR_\d+__)',
+                  cleaned,
+              )
+              if len(const_matches) != 1:
+                  sys.exit(
+                      f"::error::Expected exactly 1 const {ret} definition in app/state.blood, found {len(const_matches)}"
+                  )
+              actual = strings[int(const_matches[0][6:-2])]
+          if actual != expected:
+              sys.exit(
+                  f"::error::app_version() returns {actual!r}, expected tag {expected!r}"
+              )
+          print(f"Verified app_version() == {expected}")
+          PY
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
