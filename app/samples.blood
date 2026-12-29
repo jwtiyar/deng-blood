@@ -217,6 +217,13 @@ pub fn override_sample(
         fail SampleError.Failed { detail: "Saved sample is no longer in metadata.tsv." }
     }
 
+    let wav_st = std.sys.Fs.stat(std.path.join(data_dir, relative_path)) catch { std.sys.IoError { .. } => {
+        fail SampleError.Failed { detail: "Saved sample audio is missing." }
+    } }
+    if !(wav_st.kind is .File) {
+        fail SampleError.Failed { detail: "Saved sample audio must be a regular file." }
+    }
+
     std.sys.Fs.write_atomic(meta_path, next_meta) catch { std.sys.IoError { .. } => {
         fail SampleError.Failed { detail: "Could not update metadata.tsv." }
     } }
@@ -310,6 +317,29 @@ test "override_sample fails when the saved row is missing" {
 
         let failed = false
         let _ = override_sample(root, "clips/9999.wav", "x") catch { SampleError.Failed { .. } => {
+            failed = true
+            SampleSave { filename: "", relative_path: "", total: 0 }
+        } }
+        assert failed
+        let after = std.sys.Fs.read_text(std.path.join(root, "metadata.tsv"))?
+        assert after == before
+    }
+}
+
+test "override_sample fails when the saved wav is missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-override-nowav-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        let pcm: Vec<f32> = []
+        for _ in 0..16000u64 { pcm.push(0.1) }
+        let _ = save_sample(root, pcm.view_of(), "hi", "hi") catch { _ => { assert false; return } }
+        let before = std.sys.Fs.read_text(std.path.join(root, "metadata.tsv"))?
+        std.sys.Fs.remove(std.path.join(root, "clips/0001.wav")) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let failed = false
+        let _ = override_sample(root, "clips/0001.wav", "fixed") catch { SampleError.Failed { .. } => {
             failed = true
             SampleSave { filename: "", relative_path: "", total: 0 }
         } }
