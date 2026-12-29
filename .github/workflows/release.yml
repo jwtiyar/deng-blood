@@ -1,0 +1,113 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: v0.0.25
+  WGPU_VERSION: v29.0.1.1
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version and asset name
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="v0.0.0-dev"
+          fi
+          ASSET="deng-blood-${VERSION}-linux-x64.AppImage"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "ASSET=${ASSET}" >> "$GITHUB_ENV"
+          echo "Building asset: ${ASSET}"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libharfbuzz-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            portaudio19-dev \
+            libportaudio2 \
+            zenity \
+            curl \
+            unzip
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          BLOOD_NUM="${BLOOD_VERSION#v}"
+          mkdir -p "$HOME/.blood"
+          curl -fL --retry 3 \
+            "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_NUM}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.blood"
+          BLOOD_BIN="$(find "$HOME/.blood" -maxdepth 3 -type f -name blood | head -n 1)"
+          if [[ -z "$BLOOD_BIN" ]]; then
+            echo "error: could not locate blood binary in $HOME/.blood" >&2
+            find "$HOME/.blood" -maxdepth 3 >&2
+            exit 1
+          fi
+          chmod +x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+          "$(dirname "$BLOOD_BIN")/blood" --version
+
+      - name: Install wgpu-native ${{ env.WGPU_VERSION }}
+        shell: bash
+        run: |
+          curl -fL --retry 3 -o "$RUNNER_TEMP/wgpu.zip" \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip"
+          rm -rf "$RUNNER_TEMP/wgpu" && mkdir -p "$RUNNER_TEMP/wgpu"
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
+          sudo mkdir -p /usr/local/include /usr/local/lib
+          sudo cp -r "$RUNNER_TEMP/wgpu/include/"* /usr/local/include/
+          sudo cp "$RUNNER_TEMP/wgpu/lib/libwgpu_native.so" /usr/local/lib/
+          sudo ldconfig
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python worker dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller faster-whisper ctranslate2 onnxruntime av tokenizers huggingface_hub numpy
+
+      - name: Check and test Blood app
+        run: |
+          blood check app/
+          blood test app/
+
+      - name: Package versioned Linux AppImage
+        shell: bash
+        run: |
+          ./scripts/build-appimage.sh \
+            --output "$ASSET" \
+            --pyinstaller "$(command -v pyinstaller)"
+
+      - name: Publish release asset
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Deng Blood $GITHUB_REF_NAME" --generate-notes \
+            || true
+          gh release upload "$GITHUB_REF_NAME" "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
