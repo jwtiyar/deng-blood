@@ -2,26 +2,78 @@ name: AgentRun PR Review
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
 
 permissions:
   contents: read
   pull-requests: write
 
 concurrency:
-  group: agentrun-pr-review-${{ github.event.pull_request.number }}
+  group: agentrun-pr-review-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      count: ${{ steps.resolve.outputs.count }}
+      prs: ${{ steps.resolve.outputs.prs }}
+    steps:
+      - name: Resolve pull requests
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_PR_TITLE: ${{ github.event.pull_request.title }}
+          EVENT_PR_URL: ${{ github.event.pull_request.html_url }}
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" \
+              | jq -s '[.[][] | {
+                  number: .number,
+                  title: .title,
+                  url: .html_url,
+                  base_sha: .base.sha,
+                  head_sha: .head.sha
+                }]' > /tmp/agentrun-prs.json
+          else
+            jq -n \
+              --argjson number "${EVENT_PR_NUMBER}" \
+              --arg title "${EVENT_PR_TITLE}" \
+              --arg url "${EVENT_PR_URL}" \
+              --arg base_sha "${EVENT_BASE_SHA}" \
+              --arg head_sha "${EVENT_HEAD_SHA}" \
+              '[{number: $number, title: $title, url: $url, base_sha: $base_sha, head_sha: $head_sha}]' \
+              > /tmp/agentrun-prs.json
+          fi
+          COUNT="$(jq 'length' /tmp/agentrun-prs.json)"
+          echo "count=${COUNT}" >> "$GITHUB_OUTPUT"
+          echo "prs=$(jq -c . /tmp/agentrun-prs.json)" >> "$GITHUB_OUTPUT"
+          if [[ "${COUNT}" == "0" ]]; then
+            echo "No open pull requests to review." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Resolved ${COUNT} pull request(s) for AgentRun review." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   review:
-    if: github.event.sender.type != 'Bot'
+    needs: resolve
+    if: needs.resolve.outputs.count != '0' && (github.event_name == 'workflow_dispatch' || github.event.sender.type != 'Bot')
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.resolve.outputs.prs) }}
     runs-on: ubuntu-latest
     steps:
       - name: Check AgentRun configuration
         id: check
         env:
           AGENTRUN_API_KEY: ${{ secrets.AGENTRUN_API_KEY }}
-          IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           if [[ -z "${AGENTRUN_API_KEY}" ]]; then
             echo "configured=false" >> "$GITHUB_OUTPUT"
@@ -83,12 +135,11 @@ jobs:
           AGENTRUN_BASE_URL: ${{ vars.AGENTRUN_BASE_URL || 'https://api.agentrun.ai/v2' }}
           AGENTRUN_REVIEW_AGENT_ID: ${{ vars.AGENTRUN_REVIEW_AGENT_ID || 'wc700a84f6c-deng-blood-pr-reviewer' }}
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          BASE_REF: ${{ github.base_ref }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ matrix.pr.number }}
+          PR_URL: ${{ matrix.pr.url }}
+          PR_TITLE: ${{ matrix.pr.title }}
+          BASE_SHA: ${{ matrix.pr.base_sha }}
+          HEAD_SHA: ${{ matrix.pr.head_sha }}
         run: |
           set -euo pipefail
 
@@ -99,6 +150,15 @@ jobs:
           }
 
           git fetch --no-tags origin "${BASE_SHA}"
+          if ! git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"; then
+            echo "::warning::Could not fetch PR #${PR_NUMBER} head; skipping review."
+            exit 0
+          fi
+          FETCHED_HEAD="$(git rev-parse FETCH_HEAD)"
+          if [[ "${FETCHED_HEAD}" != "${HEAD_SHA}" ]]; then
+            echo "::notice::PR #${PR_NUMBER} head moved (${HEAD_SHA::7} -> ${FETCHED_HEAD::7}); skipping stale review."
+            exit 0
+          fi
           git diff "${BASE_SHA}...${HEAD_SHA}" -- . \
             ':(exclude,glob)**/.env' ':(exclude,glob)**/.env.*' \
             ':(exclude,glob)**/*.pem' ':(exclude,glob)**/*.key' ':(exclude,glob)**/*.p12' \

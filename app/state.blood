@@ -36,6 +36,12 @@ pub enum Msg {
     ModelsImport
     ModelsUse { path: str }
     ModelsDelete { path: str }
+    OpenSettings
+    CloseSettings
+    SettingsPathInput { text: str }
+    SettingsBrowseFolder
+    SettingsResetDir
+    SettingsSave
     EditText { text: str }
     EditChange { change: ui.FieldChange }
     PollTick
@@ -45,6 +51,8 @@ pub enum Msg {
 pub struct DengState {
     pub phase: AppPhase = .Loading
     pub model_name: str = ""
+    pub config_dir: str = ""
+    pub default_data_dir: str = ""
     pub data_dir: str = ""
     pub take_id: u64 = 0
     pub elapsed_s: f64 = 0.0
@@ -69,6 +77,9 @@ pub struct DengState {
     pub asr_root: str = ""
     pub active_model_path: str = ""
     pub models_list: Vec<ModelEntry> = []
+    pub settings_open: bool = false
+    pub settings_path_input: str = ""
+    pub settings_status: str = ""
     pub clear_open: bool = false
     pub pending_copy: str = ""
     pub copy_seq: u64 = 0
@@ -253,7 +264,29 @@ pub fn apply_action(
             else if action == "hotwords" { apply_action(mut s, .ToggleHotwords) }
             else if action == "clear" { apply_action(mut s, .RequestClear) }
             else if action == "models" { s.models_open = true }
+            else if action == "settings" {
+                s.settings_open = true
+                s.settings_path_input = s.data_dir.clone()
+                s.settings_status = ""
+            }
         }
+        .OpenSettings => {
+            s.settings_open = true
+            s.settings_path_input = s.data_dir.clone()
+            s.settings_status = ""
+        }
+        .CloseSettings => {
+            s.settings_open = false
+            s.settings_status = ""
+        }
+        .SettingsPathInput { text } => {
+            s.settings_path_input = move text
+        }
+        .SettingsResetDir => {
+            s.settings_path_input = s.default_data_dir.clone()
+            s.settings_status = ""
+        }
+        .SettingsBrowseFolder | .SettingsSave => {}
         .OpenModels => {
             s.models_open = true
             s.models_status = ""
