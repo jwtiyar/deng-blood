@@ -92,26 +92,48 @@ jobs:
         run: |
           set -euo pipefail
 
+          MARKER="<!-- agentrun-pr-review -->"
+          find_existing_comment() {
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+              | jq -rs --arg marker "$MARKER" '[.[][] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith($marker))) | .id] | last // empty'
+          }
+
           git fetch --no-tags origin "${BASE_SHA}"
           git diff "${BASE_SHA}...${HEAD_SHA}" -- . \
-            ':!.env' ':!.env.*' ':!*.pem' ':!*.key' ':!*.p12' ':!*.pfx' ':!*.jks' ':!*id_rsa*' ':!*id_ed25519*' \
+            ':(exclude,glob)**/.env' ':(exclude,glob)**/.env.*' \
+            ':(exclude,glob)**/*.pem' ':(exclude,glob)**/*.key' ':(exclude,glob)**/*.p12' \
+            ':(exclude,glob)**/*.pfx' ':(exclude,glob)**/*.jks' \
+            ':(exclude,glob)**/*id_rsa*' ':(exclude,glob)**/*id_ed25519*' \
             > /tmp/changes.raw.patch
 
           if [[ ! -s /tmp/changes.raw.patch ]]; then
             echo "No code changes to review; skipping." | tee -a "$GITHUB_STEP_SUMMARY"
+            EXISTING_ID="$(find_existing_comment)"
+            if [[ -n "$EXISTING_ID" ]]; then
+              printf '%s\n### AgentRun PR Review (`%s`)\n\nNo reviewable changes at this commit. The previous review is superseded.\n' \
+                "$MARKER" "${HEAD_SHA::7}" > /tmp/comment.md
+              gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" -F body=@/tmp/comment.md
+            fi
             exit 0
           fi
 
           python3 - <<'PY'
           import re
           text = open("/tmp/changes.raw.patch", encoding="utf-8", errors="replace").read()
-          patterns = [
+
+          # Redact a multiline key block line by line so diff prefixes and hunk counts stay valid.
+          def redact_block(m):
+              lines = m.group(0).split("\n")
+              return "\n".join(["[REDACTED]"] + [l[:1] + "[REDACTED]" for l in lines[1:]])
+
+          text = re.sub(
               r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+              redact_block, text)
+          for pat in [
               r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
               r"\bAKIA[0-9A-Z]{16}\b",
               r"\bsk-[A-Za-z0-9_-]{20,}\b",
-          ]
-          for pat in patterns:
+          ]:
               text = re.sub(pat, "[REDACTED]", text)
           open("/tmp/changes.patch", "w", encoding="utf-8").write(text)
           PY
@@ -158,7 +180,6 @@ jobs:
             echo "::error::AgentRun review returned no final answer."
             exit 1
           fi
-          MARKER="<!-- agentrun-pr-review -->"
           {
             echo "$MARKER"
             echo "### AgentRun PR Review (\`${HEAD_SHA::7}\`)"
@@ -166,8 +187,7 @@ jobs:
             cat /tmp/review.md
           } > /tmp/comment.md
 
-          EXISTING_ID="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-            | jq -rs --arg marker "$MARKER" '[.[][] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith($marker))) | .id] | last // empty')"
+          EXISTING_ID="$(find_existing_comment)"
 
           CURRENT_HEAD="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid -q .headRefOid)"
           if [[ "$CURRENT_HEAD" != "$HEAD_SHA" ]]; then
