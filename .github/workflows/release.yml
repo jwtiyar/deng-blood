@@ -89,8 +89,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install pyinstaller faster-whisper ctranslate2 onnxruntime av tokenizers huggingface_hub numpy
 
-      - name: Check and test Blood app
+      - name: Fetch, check, and test Blood app
         run: |
+          blood pkg fetch
           blood check app/
           blood test app/
 
