@@ -35,17 +35,30 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: |
-          python3 -c '
+          python3 - <<'PY'
           import os, re, sys
+
           src = open("app/state.blood", encoding="utf-8").read()
-          m = re.search(r"pub\s+fn\s+app_version\s*\(\s*\)\s*->\s*str\s*\{\s*\"([^\"]+)\"\s*\}", src)
+          cleaned = re.sub(
+              r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/',
+              lambda m: m.group(0) if m.group(0).startswith('"') else " ",
+              src,
+          )
+          matches = re.findall(
+              r'\bpub\s+fn\s+app_version\s*\(\s*\)\s*->\s*str\s*\{\s*"([^"]+)"\s*\}',
+              cleaned,
+          )
           expected = os.environ["VERSION"]
-          if not m:
-              sys.exit("::error::Could not parse app_version() return literal in app/state.blood")
-          if m.group(1) != expected:
-              sys.exit(f"::error::app_version() returns {m.group(1)!r}, expected tag {expected!r}")
+          if len(matches) != 1:
+              sys.exit(
+                  f"::error::Expected exactly 1 app_version() definition in app/state.blood, found {len(matches)}"
+              )
+          if matches[0] != expected:
+              sys.exit(
+                  f"::error::app_version() returns {matches[0]!r}, expected tag {expected!r}"
+              )
           print(f"Verified app_version() == {expected}")
-          '
+          PY
 
       - name: Install system dependencies
         run: |

@@ -34,9 +34,32 @@ jobs:
         with:
           fetch-depth: 0
 
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.configured == 'true'
+        with:
+          node-version: "24"
+
       - name: Install AgentRun CLI
         if: steps.check.outputs.configured == 'true'
-        run: curl -fsSL https://agentrun.ai/install | sh -s -- --no-start
+        env:
+          AGENTRUN_VERSION: "0.4.1550"
+          AGENTRUN_SHA256: "27e921a440c4cec427b585e2eb03d1aa00492def9989a7b8956850fabf70791e"
+        run: |
+          set -euo pipefail
+          TGZ="${RUNNER_TEMP}/agentrun-${AGENTRUN_VERSION}.tgz"
+          DEST="${HOME}/.agentrun-cli"
+          curl -fsSL --retry 3 -o "$TGZ" \
+            "https://registry.npmjs.org/@parcha/agentrun/-/agentrun-${AGENTRUN_VERSION}.tgz"
+          printf '%s  %s\n' "$AGENTRUN_SHA256" "$TGZ" | sha256sum -c -
+          rm -rf "$DEST" && mkdir -p "$DEST"
+          tar -xzf "$TGZ" -C "$DEST"
+          mkdir -p "${HOME}/.agentrun/bin"
+          cat > "${HOME}/.agentrun/bin/agentrun" <<'EOF'
+          #!/usr/bin/env bash
+          exec node "${HOME}/.agentrun-cli/package/bin/agentrun.mjs" "$@"
+          EOF
+          chmod +x "${HOME}/.agentrun/bin/agentrun"
+          "${HOME}/.agentrun/bin/agentrun" --version
 
       - name: Run AgentRun PR reviewer
         if: steps.check.outputs.configured == 'true'
