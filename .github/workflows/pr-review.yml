@@ -84,7 +84,7 @@ jobs:
                 )
               },
               file_ids: [$patch_fid],
-              max_cost_usd: 5.00
+              max_cost_usd: 10.00
             }' > /tmp/review-run.json
 
           ~/.agentrun/bin/agentrun runs start "$AGENTRUN_REVIEW_AGENT_ID" \
