@@ -23,6 +23,7 @@ pub enum Msg {
     OpenPalette
     ClosePalette
     PaletteQuery { text: str }
+    PaletteEnter
     PaletteRun { action: str }
     OpenModels
     CloseModels
@@ -31,12 +32,20 @@ pub enum Msg {
     ModelsBrowseCt2
     ModelsImport
     ModelsUse { path: str }
+    ModelsDeleteAsk { path: str }
+    ModelsDeleteDismiss
     ModelsDelete { path: str }
     EditText { text: str }
     EditChange { change: ui.FieldChange }
     PollTick
     Quit
 }
+
+pub const PEAK_BUCKETS: u64 = 120u64
+pub const PEAK_BUCKET_S: f64 = 0.25
+pub const RECORD_SECONDS: f64 = 30.0
+pub const SILENCE_LEVEL: f32 = 0.02
+pub const SILENCE_AFTER_S: f64 = 2.0
 
 pub struct DengState {
     pub phase: AppPhase = .Loading
@@ -48,6 +57,7 @@ pub struct DengState {
     pub cpu_s: f64 = 0.0
     pub has_cpu: bool = false
     pub level: f32 = 0.0
+    pub peaks: Vec<f32> = []
     pub hotwords: bool = false
     pub raw_text: str = ""
     pub corrected_text: str = ""
@@ -65,6 +75,7 @@ pub struct DengState {
     pub asr_root: str = ""
     pub active_model_path: str = ""
     pub models_list: Vec<ModelEntry> = []
+    pub models_delete_pending: str = ""
     pub clear_open: bool = false
     pub pending_copy: str = ""
     pub copy_seq: u64 = 0
@@ -72,25 +83,14 @@ pub struct DengState {
     pub quit_requested: bool = false
 }
 
-pub fn phase_slug(p: AppPhase) -> str {
+pub fn phase_label(p: AppPhase) -> str {
     match p {
-        .Loading => "LOADING"
-        .Idle => "IDLE"
-        .Recording => "RECORDING"
-        .Transcribing => "TRANSCRIBING"
-        .Review => "REVIEW"
-        .Error => "ERROR"
-    }
-}
-
-pub fn phase_tape_label(p: AppPhase) -> str {
-    match p {
-        .Loading => "LOADING MODEL"
-        .Idle => "IDLE / READY"
-        .Recording => "RECORDING / LIVE"
-        .Transcribing => "TRANSCRIBING / CPU"
-        .Review => "REVIEW / RAW + CORRECTION"
-        .Error => "ERROR / CHECK NOTICE"
+        .Loading => "Loading model"
+        .Idle => "Ready"
+        .Recording => "Recording"
+        .Transcribing => "Transcribing"
+        .Review => "Review"
+        .Error => "Needs attention"
     }
 }
 
@@ -114,8 +114,161 @@ pub fn can_clear(s: DengState) -> bool {
     !(s.phase is .Loading) && !(s.phase is .Transcribing) && !(s.phase is .Recording) && ((s.phase is .Review) || (s.phase is .Error) || !s.corrected_text.is_empty())
 }
 
+pub fn can_toggle_hotwords(s: DengState) -> bool {
+    !(s.phase is .Loading) && !(s.phase is .Recording) && !(s.phase is .Transcribing)
+}
+
+pub fn can_open_models(s: DengState) -> bool {
+    !(s.phase is .Recording) && !(s.phase is .Transcribing)
+}
+
 pub fn is_edited(s: DengState) -> bool {
     (s.phase is .Review) && s.corrected_text != s.raw_text
+}
+
+pub fn clamp01(v: f32) -> f32 {
+    if v.is_nan() || v < 0.0 { 0.0 } else { if v > 1.0 { 1.0 } else { v } }
+}
+
+pub fn peak_max(peaks: Vec<f32>) -> f32 {
+    let m: f32 = 0.0
+    for p in peaks {
+        if p > m { m = p }
+    }
+    m
+}
+
+/// Keeps the loudest level observed in the 0.25 s bucket covering `elapsed_s`.
+pub fn record_peak(mut peaks: Vec<f32>, elapsed_s: f64, level: f32) {
+    let lv = clamp01(level)
+    let e = if elapsed_s > 0.0 { elapsed_s } else { 0.0 }
+    let bucket = (e / PEAK_BUCKET_S).to_u64()
+    let idx = if bucket >= PEAK_BUCKETS { PEAK_BUCKETS - 1u64 } else { bucket }
+    while peaks.len() <= idx {
+        peaks.push(0.0)
+    }
+    if lv > peaks[idx] {
+        peaks[idx] = lv
+    }
+}
+
+/// Distributes captured samples across 120 buckets, whatever the take length, clamped to 0..1.
+pub fn peaks_from_samples(samples: Vec<f32>, duration_s: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let n = samples.len()
+    if n == 0u64 || duration_s <= 0.0 {
+        for _ in 0..PEAK_BUCKETS { out.push(0.0) }
+        return move out
+    }
+    for i in 0..PEAK_BUCKETS {
+        let a = i * n / PEAK_BUCKETS
+        let b = (i + 1u64) * n / PEAK_BUCKETS
+        let m: f32 = 0.0
+        if b > a {
+            for k in a..b {
+                let v = samples[k]
+                let av = if v < 0.0 { -v } else { v }
+                if av > m { m = av }
+            }
+        }
+        out.push(clamp01(m))
+    }
+    move out
+}
+
+/// Right-to-left position: fraction 0 sits at `right` (now) and fraction 1 at `left` (oldest).
+pub fn tape_x(frac: f32, left: f32, right: f32) -> f32 {
+    right - clamp01(frac) * (right - left)
+}
+
+/// Fraction of the tape width where bucket `index` sits for the given phase.
+pub fn peak_fraction(phase: AppPhase, index: u64) -> f32 {
+    if phase is .Recording {
+        ((index.to_f32() + 0.5) * 0.25) / RECORD_SECONDS.to_f32()
+    } else {
+        (index.to_f32() + 0.5) / PEAK_BUCKETS.to_f32()
+    }
+}
+
+pub fn is_silent_recording(s: DengState) -> bool {
+    (s.phase is .Recording) && s.elapsed_s >= SILENCE_AFTER_S && peak_max(s.peaks) < SILENCE_LEVEL
+}
+
+// Count Unicode codepoints (UTF-8 leading bytes) so Arabic/Sorani words wrap accurately.
+pub fn utf8_char_count(s: str) -> u64 {
+    let bytes = std.bytes.of_str(s).view_of()
+    let n: u64 = 0u64
+    for i in 0..bytes.len() {
+        // Skip UTF-8 continuation bytes (0b10xxxxxx).
+        if (bytes[i] & 0xC0u8) != 0x80u8 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn transcript_pt(raw_text: str) -> f32 {
+    if utf8_char_count(raw_text) <= 60u64 { 28.0 } else { 22.0 }
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let out = ""
+    for raw in s.chars() {
+        let cp: u32 = raw
+        if cp >= 0x41u32 && cp <= 0x5Au32 {
+            cp += 0x20u32
+        }
+        std.text.push_scalar(mut out, cp)
+    }
+    out
+}
+
+pub fn palette_matches(query: str, title: str, shortcut: str) -> bool {
+    let q = to_lower_ascii(query.trim())
+    if q.is_empty() { return true }
+    to_lower_ascii(title).contains(q) || to_lower_ascii(shortcut).contains(q)
+}
+
+pub struct CommandEntry {
+    pub key: str
+    pub title: str
+    pub shortcut: str
+    pub action: str
+    pub enabled: bool
+}
+
+pub fn palette_commands(s: DengState) -> Vec<CommandEntry> {
+    let out: Vec<CommandEntry> = []
+    out.push(CommandEntry {
+        key: "rec"
+        title: if s.phase is .Recording { "Stop recording" } else { "Start recording" }
+        shortcut: "Ctrl+Shift+Space"
+        action: "record"
+        enabled: can_record(s)
+    })
+    out.push(CommandEntry { key: "rep", title: "Replay take", shortcut: "Ctrl+Shift+P", action: "replay", enabled: can_replay(s) })
+    out.push(CommandEntry { key: "cpy", title: "Copy text", shortcut: "Ctrl+Shift+C", action: "copy", enabled: can_copy(s) })
+    out.push(CommandEntry { key: "sav", title: "Save sample", shortcut: "Ctrl+S", action: "save", enabled: can_save(s) })
+    out.push(CommandEntry {
+        key: "hw"
+        title: if s.hotwords { "Turn off English dev hotwords" } else { "Turn on English dev hotwords" }
+        shortcut: "Ctrl+Shift+H"
+        action: "hotwords"
+        enabled: can_toggle_hotwords(s)
+    })
+    out.push(CommandEntry { key: "clr", title: "Clear take", shortcut: "Ctrl+Shift+L", action: "clear", enabled: can_clear(s) })
+    out.push(CommandEntry { key: "mod", title: "Manage models", shortcut: "", action: "models", enabled: can_open_models(s) })
+    move out
+}
+
+pub fn palette_first_action(s: DengState) -> Option<str> {
+    let cmds = palette_commands(s)
+    for c in cmds {
+        if c.enabled && palette_matches(s.palette_query, c.title, c.shortcut) {
+            return .Some(c.action.clone())
+        }
+    }
+    .None
 }
 
 pub fn apply_action(
@@ -128,6 +281,12 @@ pub fn apply_action(
             if s.phase is .Recording {
                 let count = AudioIO.stop_record()
                 s.level = 0.0
+                let dur_s = if count > 0 { count.to_f64() / SAMPLE_RATE.to_f64() } else { 0.0 }
+                s.peaks = peaks_from_samples(AudioIO.copy_samples(), dur_s)
+                if count > 0 {
+                    s.duration_s = dur_s
+                    s.elapsed_s = dur_s
+                }
                 if count < MIN_SAMPLES.to_i64() {
                     s.phase = .Idle
                     s.notice = "Too short — record at least 0.3 seconds."
@@ -140,8 +299,6 @@ pub fn apply_action(
                     s.error = ""
                     return
                 }
-                s.duration_s = count.to_f64() / SAMPLE_RATE.to_f64()
-                s.elapsed_s = s.duration_s
                 let rc = Asr.transcribe_last(s.hotwords)
                 if rc != 0 {
                     s.phase = .Error
@@ -162,6 +319,7 @@ pub fn apply_action(
                 s.elapsed_s = 0.0
                 s.duration_s = 0.0
                 s.level = 0.0
+                s.peaks = []
                 s.error = ""
                 let rc = AudioIO.start_record()
                 if rc != 0 {
@@ -188,7 +346,7 @@ pub fn apply_action(
             if !can_copy(s) { return }
             s.pending_copy = s.corrected_text.clone()
             s.copy_seq += 1
-            s.notice = "Corrected text copied"
+            s.notice = "Copied to clipboard"
             s.error = ""
         }
         .SaveSample => {
@@ -217,6 +375,7 @@ pub fn apply_action(
             s.has_cpu = false
             s.duration_s = 0.0
             s.elapsed_s = 0.0
+            s.peaks = []
             s.notice = "Ready"
             s.error = ""
         }
@@ -224,7 +383,7 @@ pub fn apply_action(
             s.clear_open = false
         }
         .ToggleHotwords => {
-            if (s.phase is .Loading) || (s.phase is .Recording) || (s.phase is .Transcribing) { return }
+            if !can_toggle_hotwords(s) { return }
             s.hotwords = !s.hotwords
             s.notice = if s.hotwords { "English dev hotwords enabled" } else { "Pure Sorani mode" }
         }
@@ -239,6 +398,12 @@ pub fn apply_action(
         .PaletteQuery { text } => {
             s.palette_query = move text
         }
+        .PaletteEnter => {
+            if !s.palette_open { return }
+            if palette_first_action(s) is .Some(action) {
+                apply_action(mut s, .PaletteRun { action })
+            }
+        }
         .PaletteRun { action } => {
             s.palette_open = false
             s.palette_query = ""
@@ -248,15 +413,24 @@ pub fn apply_action(
             else if action == "save" { apply_action(mut s, .SaveSample) }
             else if action == "hotwords" { apply_action(mut s, .ToggleHotwords) }
             else if action == "clear" { apply_action(mut s, .RequestClear) }
-            else if action == "models" { s.models_open = true }
+            else if action == "models" {
+                if can_open_models(s) {
+                    s.models_open = true
+                    s.models_status = ""
+                    s.models_delete_pending = ""
+                }
+            }
         }
         .OpenModels => {
+            if !can_open_models(s) { return }
             s.models_open = true
             s.models_status = ""
+            s.models_delete_pending = ""
         }
         .CloseModels => {
             s.models_open = false
             s.models_status = ""
+            s.models_delete_pending = ""
         }
         .ModelsPathInput { text } => {
             s.models_path_input = move text
@@ -264,12 +438,27 @@ pub fn apply_action(
         .ModelsBrowseGguf => {}
         .ModelsBrowseCt2 => {}
         .ModelsImport => {}
-        .ModelsUse { .. } => {}
-        .ModelsDelete { .. } => {}
+        .ModelsUse { .. } => {
+            s.models_delete_pending = ""
+        }
+        .ModelsDeleteAsk { path } => {
+            if s.models_open { s.models_delete_pending = move path }
+        }
+        .ModelsDeleteDismiss => {
+            s.models_delete_pending = ""
+        }
+        .ModelsDelete { .. } => {
+            s.models_delete_pending = ""
+        }
         .EditText { text } => {
             if s.phase is .Review {
                 s.edit_field.set(text)
                 s.corrected_text = s.edit_field.value.clone()
+                if s.saved {
+                    s.saved = false
+                    s.saved_path = ""
+                    s.notice = "Edited after saving"
+                }
                 s.error = ""
             }
         }
@@ -278,6 +467,11 @@ pub fn apply_action(
                 let action = s.edit_field.apply_change(change)
                 if action is .Changed {
                     s.corrected_text = s.edit_field.value.clone()
+                    if s.saved {
+                        s.saved = false
+                        s.saved_path = ""
+                        s.notice = "Edited after saving"
+                    }
                     s.error = ""
                 }
             }
@@ -300,6 +494,7 @@ pub fn apply_action(
             } else if s.phase is .Recording {
                 s.level = AudioIO.level()
                 s.elapsed_s = AudioIO.elapsed_ms().to_f64() / 1000.0
+                record_peak(mut s.peaks, s.elapsed_s, s.level)
             } else if s.phase is .Transcribing {
                 let st = Asr.status()
                 if st == ASR_RESULT_READY {
@@ -370,8 +565,13 @@ test "state machine records, transcribes with Sorani cleanup, edits, saves, and 
         apply_action(mut s, .RecordToggle)
         assert s.phase is .Recording
 
+        apply_action(mut s, .PollTick)
+        // FakeAudio reports 2000 ms elapsed -> 0.25 s bucket index 8.
+        assert s.peaks.len() == 9u64 && s.peaks[8u64] == 0.5
+
         apply_action(mut s, .RecordToggle)
         assert s.phase is .Transcribing
+        assert s.peaks.len() == 120u64 && peak_max(s.peaks) == 0.1
 
         apply_action(mut s, .PollTick)
         assert s.phase is .Review
@@ -386,6 +586,9 @@ test "state machine records, transcribes with Sorani cleanup, edits, saves, and 
         assert s.saved && s.saved_path == "clips/0001.wav"
         assert !can_replay(s) && !can_save(s)
 
+        apply_action(mut s, .EditText { text: "دەباشە بڕۆ برا" })
+        assert !s.saved && s.saved_path.is_empty() && can_replay(s) && can_save(s)
+
         apply_action(mut s, .RequestClear)
         assert s.clear_open
         apply_action(mut s, .CancelClear)
@@ -393,6 +596,138 @@ test "state machine records, transcribes with Sorani cleanup, edits, saves, and 
 
         apply_action(mut s, .RequestClear)
         apply_action(mut s, .ConfirmClear)
-        assert (s.phase is .Idle) && s.raw_text.is_empty()
+        assert (s.phase is .Idle) && s.raw_text.is_empty() && s.peaks.len() == 0u64
     }
+}
+
+test "peaks_from_samples builds 120 buckets, clamps peaks, handles silent and sub-second takes" {
+    let empty: Vec<f32> = []
+    let pe = peaks_from_samples(empty, 1.0)
+    assert pe.len() == 120u64 && peak_max(pe) == 0.0
+    let zeros: Vec<f32> = []
+    for _ in 0..1000u64 { zeros.push(0.0) }
+    let pz = peaks_from_samples(zeros, 2.0)
+    assert pz.len() == 120u64 && peak_max(pz) == 0.0
+
+    let loud: Vec<f32> = []
+    for i in 0..1000u64 {
+        if i % 5u64 == 0u64 { loud.push(-2.5) } else { loud.push(0.3) }
+    }
+    let pl = peaks_from_samples(loud, 0.0625)
+    assert pl.len() == 120u64 && peak_max(pl) <= 1.0 && peak_max(pl) == 1.0
+
+    // A 50 ms take (800 samples) still spreads across all 120 buckets.
+    let short: Vec<f32> = []
+    for _ in 0..800u64 { short.push(0.5) }
+    let pshort = peaks_from_samples(short, 0.05)
+    assert pshort.len() == 120u64 && pshort[0u64] == 0.5 && pshort[119u64] == 0.5
+}
+
+test "record_peak clamps level, keeps bucket max, and caps at 120 buckets" {
+    let p: Vec<f32> = []
+    record_peak(mut p, 0.0, 0.4)
+    record_peak(mut p, 0.24, -1.0)
+    assert p.len() == 1u64 && p[0u64] == 0.4
+    record_peak(mut p, 0.30, 3.0)
+    assert p.len() == 2u64 && p[1u64] == 1.0
+    record_peak(mut p, 29.9, 0.7)
+    assert p.len() == 120u64 && p[119u64] == 0.7
+    record_peak(mut p, 45.0, 0.9)
+    assert p.len() == 120u64 && p[119u64] == 0.9
+
+    let silent = DengState { phase: .Recording, elapsed_s: 2.1 }
+    assert is_silent_recording(silent)
+    silent.elapsed_s = 1.9
+    assert !is_silent_recording(silent)
+    silent.elapsed_s = 2.1
+    silent.peaks.push(0.5)
+    assert !is_silent_recording(silent)
+}
+
+test "tape_x runs right to left" {
+    assert tape_x(0.0, 10.0, 110.0) == 110.0
+    assert tape_x(1.0, 10.0, 110.0) == 10.0
+    assert tape_x(0.5, 10.0, 110.0) == 60.0
+    let end = tape_x(peak_fraction(.Review, 0u64), 10.0, 110.0)
+    let start = tape_x(peak_fraction(.Review, 119u64), 10.0, 110.0)
+    assert end > start
+    let f40 = peak_fraction(.Recording, 40u64)
+    assert f40 > 0.337 && f40 < 0.338
+}
+
+test "palette enter runs first enabled match and guards block hidden actions" {
+    provide { FakeAudio, FakeAsr, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-palette-")?
+        defer tmp.close_quiet()
+        let s = DengState { phase: .Idle, model_name: "ct2-ckb", data_dir: tmp.path(), notice: "" }
+
+        apply_action(mut s, .Copy)
+        assert s.copy_seq == 0u64 && s.notice.is_empty()
+        apply_action(mut s, .Replay)
+        assert s.error.is_empty() && s.notice.is_empty()
+        // PaletteEnter with the palette closed does nothing.
+        apply_action(mut s, .PaletteEnter)
+        assert !s.clear_open && !s.models_open && !s.palette_open
+
+        // While Idle, Enter on "manage" opens the models overlay.
+        apply_action(mut s, .OpenPalette)
+        apply_action(mut s, .PaletteQuery { text: "manage" })
+        apply_action(mut s, .PaletteEnter)
+        assert !s.palette_open && s.models_open
+        apply_action(mut s, .CloseModels)
+        assert !s.models_open
+
+        // While Recording every command is disabled: Enter runs nothing.
+        apply_action(mut s, .RecordToggle)
+        assert s.phase is .Recording
+        apply_action(mut s, .OpenPalette)
+        apply_action(mut s, .PaletteQuery { text: "manage" })
+        apply_action(mut s, .PaletteEnter)
+        assert s.palette_open && !s.models_open
+        apply_action(mut s, .ClosePalette)
+
+        apply_action(mut s, .ToggleHotwords)
+        assert !s.hotwords
+        apply_action(mut s, .OpenModels)
+        assert !s.models_open
+        apply_action(mut s, .RequestClear)
+        assert !s.clear_open
+
+        apply_action(mut s, .RecordToggle)
+        apply_action(mut s, .PollTick)
+        apply_action(mut s, .PollTick)
+        assert s.phase is .Review && s.copy_seq == 1u64
+
+        apply_action(mut s, .EditText { text: "دەباشە بڕۆ" })
+        apply_action(mut s, .SaveSample)
+        assert s.saved
+        apply_action(mut s, .OpenPalette)
+        apply_action(mut s, .PaletteQuery { text: "copy" })
+        apply_action(mut s, .PaletteEnter)
+        assert s.copy_seq == 2u64 && s.notice == "Copied to clipboard" && s.pending_copy == "دەباشە بڕۆ"
+
+        apply_action(mut s, .OpenPalette)
+        apply_action(mut s, .PaletteQuery { text: "zzzz" })
+        apply_action(mut s, .PaletteEnter)
+        // No match: the palette stays open and nothing runs.
+        assert s.palette_open && s.copy_seq == 2u64
+        apply_action(mut s, .ClosePalette)
+        assert !s.palette_open
+
+        apply_action(mut s, .OpenModels)
+        assert s.models_open
+        apply_action(mut s, .ModelsDeleteAsk { path: "/tmp/x" })
+        assert s.models_delete_pending == "/tmp/x"
+        apply_action(mut s, .ModelsDeleteDismiss)
+        assert s.models_delete_pending.is_empty()
+        apply_action(mut s, .CloseModels)
+        assert !s.models_open
+    }
+}
+
+test "palette_first_action scratch" {
+    let s = DengState { phase: .Idle, palette_open: true }
+    s.palette_query = "manage"
+    let first = palette_first_action(s)
+    assert first is .Some(_)
 }

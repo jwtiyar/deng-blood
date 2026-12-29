@@ -7,12 +7,19 @@ struct CliOpts {
     data_dir: str = ""
     headless_render: str = ""
     demo_state: str = "idle"
+    demo_w: f64 = 1040.0
+    demo_h: f64 = 760.0
     smoke_test: bool = false
 }
 
-struct HostState {
-    app: DengState
-    inbox: Vec<Msg> = []
+priv fn parse_u64_simple(s: str) -> u64 {
+    let n: u64 = 0u64
+    for raw in s.trim().chars() {
+        let cp: u32 = raw
+        if cp < 0x30u32 || cp > 0x39u32 { return 0u64 }
+        n = n * 10u64 + (cp - 0x30u32).to_u64()
+    }
+    n
 }
 
 priv fn parse_cli(args: Vec<str>) -> CliOpts {
@@ -35,6 +42,15 @@ priv fn parse_cli(args: Vec<str>) -> CliOpts {
         } else if a == "--demo-state" && i + 1 < args.len() {
             opts.demo_state = args[i + 1].clone()
             i += 2
+        } else if a == "--size" && i + 1 < args.len() {
+            let parts = args[i + 1].split("x")
+            if parts.len() == 2u64 {
+                let w = parse_u64_simple(parts[0u64])
+                let h = parse_u64_simple(parts[1u64])
+                if w > 0u64 { opts.demo_w = w.to_f64() }
+                if h > 0u64 { opts.demo_h = h.to_f64() }
+            }
+            i += 2
         } else if a == "--smoke-test" {
             opts.smoke_test = true
             i += 1
@@ -43,6 +59,11 @@ priv fn parse_cli(args: Vec<str>) -> CliOpts {
         }
     }
     opts
+}
+
+struct HostState {
+    app: DengState
+    inbox: Vec<Msg> = []
 }
 
 priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
@@ -136,21 +157,76 @@ priv fn resolve_asr_launch(project_root: str) -> (str, str) needs { std.sys.Env,
 }
 
 priv fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
-    let _ = sh.font(FACE_SANS, "Geist", 0u8)
-    let _ = sh.font(FACE_SANS_BOLD, "Geist", 3u8)
-    let _ = sh.font(FACE_MONO, "Geist Mono", 0u8)
+    // Absolute paths pin Geist/Geist Mono; family lookups grabbed a proportional fallback.
+    if !sh.font(FACE_SANS, "/home/jwty/.fonts/geist-font/Geist/ttf/Geist-Regular.ttf", 0u8) {
+        let _ = sh.font(FACE_SANS, "Geist", 0u8)
+    }
+    if !sh.font(FACE_SANS_BOLD, "/home/jwty/.fonts/geist-font/Geist/ttf/Geist-Bold.ttf", 0u8) {
+        let _ = sh.font(FACE_SANS_BOLD, "Geist", 3u8)
+    }
+    if !sh.font(FACE_MONO, "/home/jwty/.fonts/geist-font/GeistMono/ttf/GeistMono-Regular.ttf", 0u8) {
+        let _ = sh.font(FACE_MONO, "Geist Mono", 0u8)
+    }
     let _ = sh.font(FACE_ARABIC, "Noto Naskh Arabic", 0u8)
 }
 
 priv fn layout_edit_field(mut s: DengState, host: u64, vp_w: f32) needs { ui.WindowHost } {
     if !(s.phase is .Review) { return }
-    let est = (vp_w - 312.0) * 0.5 - 56.0
-    let field_w = if est > 200.0 { est } else { 200.0 }
-    s.edit_field.layout(host, ui.FieldFont { size: 17.0, face: FACE_ARABIC }, field_w)
+    let raw_w = vp_w - 48.0
+    let content_w = if raw_w < 1312.0 { raw_w } else { 1312.0 }
+    let left_w = std.f32.floor(content_w * 0.42)
+    let inner = content_w - left_w - 44.0
+    let field_w = if inner > 200.0 { inner } else { 200.0 }
+    s.edit_field.layout(host, ui.FieldFont { size: transcript_pt(s.raw_text), face: FACE_ARABIC }, field_w)
 }
 
-priv fn make_demo_state(kind: str) -> DengState {
-    if kind == "review" {
+priv fn demo_peaks() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..PEAK_BUCKETS {
+        let fi = i.to_f32()
+        let wave = 0.5 + 0.5 * std.f32.sin(fi * 0.37 + 1.1)
+        let wave2 = 0.5 + 0.5 * std.f32.sin(fi * 0.83 + 0.4)
+        let v = 0.18 + 0.62 * wave * (0.55 + 0.45 * wave2)
+        out.push(clamp01(v))
+    }
+    out
+}
+
+priv fn demo_long_text() -> str {
+    let base = "دەم ئەسر بڕۆ برا و ئەی پی ئای و کۆمیت بکە بە تەواوی لەسەر ئامێرەکەت "
+    let out = ""
+    for _ in 0..12u64 {
+        out = "${out}${base}"
+    }
+    out
+}
+
+pub fn make_demo_state(kind: str) -> DengState {
+    if kind == "loading" {
+        let s = DengState { phase: .Loading, model_name: "ct2-ckb", notice: "Loading model…" }
+        s
+    } else if kind == "recording" {
+        let s = DengState {
+            phase: .Recording
+            model_name: "ct2-ckb"
+            elapsed_s: 8.2
+            level: 0.5
+            peaks: demo_peaks()
+            notice: "Listening…"
+        }
+        s
+    } else if kind == "transcribing" {
+        let s = DengState {
+            phase: .Transcribing
+            model_name: "ct2-ckb"
+            elapsed_s: 8.2
+            duration_s: 8.2
+            peaks: demo_peaks()
+            anim_phase: 3.2
+            notice: "Transcribing…"
+        }
+        s
+    } else if kind == "review" || kind == "clear" {
         let s = DengState {
             phase: .Review
             model_name: "ct2-ckb"
@@ -162,8 +238,80 @@ priv fn make_demo_state(kind: str) -> DengState {
             raw_text: "دەم ئەسر بڕۆ برا"
             corrected_text: "دەباشە بڕۆ برا"
             notice: "Copied to clipboard"
+            peaks: demo_peaks()
+            clear_open: kind == "clear"
         }
         s.edit_field.set("دەباشە بڕۆ برا")
+        s
+    } else if kind == "review-long" {
+        let raw = demo_long_text()
+        let corrected = "${raw} ە"
+        let s = DengState {
+            phase: .Review
+            model_name: "ct2-ckb"
+            take_id: 2u64
+            duration_s: 21.7
+            elapsed_s: 21.7
+            cpu_s: 2.86
+            has_cpu: true
+            raw_text: raw.clone()
+            corrected_text: corrected.clone()
+            notice: "Copied to clipboard"
+            peaks: demo_peaks()
+        }
+        s.edit_field.set(corrected)
+        s
+    } else if kind == "error" {
+        let s = DengState {
+            phase: .Error
+            model_name: ""
+            error: "Could not start ASR worker: python3 exited with code 1. Check the model folder and try again."
+            notice: "Model unavailable"
+        }
+        s
+    } else if kind == "models" || kind == "models-empty" || kind == "models-delete" {
+        let s = DengState {
+            phase: .Idle
+            model_name: "ct2-ckb"
+            notice: "Ready"
+            models_open: true
+            models_dir: "/home/jwty/.local/share/deng/models"
+            asr_root: "/home/jwty/My-projects-Vibe/kurdish-asr"
+            active_model_path: "/home/jwty/My-projects-Vibe/kurdish-asr/ct2-ckb"
+        }
+        if kind == "models" || kind == "models-delete" {
+            let list: Vec<ModelEntry> = []
+            list.push(ModelEntry {
+                name: "ct2-ckb"
+                path: "/home/jwty/My-projects-Vibe/kurdish-asr/ct2-ckb"
+                format: .Ct2
+                managed: false
+            })
+            list.push(ModelEntry {
+                name: "whisper-large-v3-turbo-ct2-converted-q8"
+                path: "/home/jwty/.local/share/deng/models/imported/whisper-large-v3-turbo-ct2-converted-q8"
+                format: .Gguf
+                managed: true
+            })
+            list.push(ModelEntry {
+                name: "sorani-small"
+                path: "/home/jwty/.local/share/deng/models/imported/sorani-small"
+                format: .Gguf
+                managed: true
+            })
+            s.models_list = list
+        }
+        if kind == "models-delete" {
+            s.models_delete_pending = "/home/jwty/.local/share/deng/models/imported/sorani-small"
+        }
+        s
+    } else if kind == "palette" {
+        let s = DengState {
+            phase: .Idle
+            model_name: "ct2-ckb"
+            notice: "Ready"
+            palette_open: true
+        }
         s
     } else {
         DengState {
@@ -174,19 +322,21 @@ priv fn make_demo_state(kind: str) -> DengState {
     }
 }
 
-priv fn run_headless_render(out_path: str, demo_kind: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+priv fn run_headless_render(out_path: str, demo_kind: str, demo_w: f64, demo_h: f64) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
     let state = make_demo_state(demo_kind)
-    let sh = ui.Window.open(1040.0, 760.0, "Deng", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    let w_pt = if demo_w < 100.0 { 1040.0 } else { demo_w.to_f32() }
+    let h_pt = if demo_h < 100.0 { 760.0 } else { demo_h.to_f32() }
+    let sh = ui.Window.open(w_pt, h_pt, "Deng", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
     if !sh.is_open() {
         std.sys.Stdio.eprintln("deng-blood: failed to open headless GPU surface")
         return 1u8
     }
     defer sh.close()
     register_fonts(mut sh)
-    let w = ui.Scene.new<Msg>(1040.0, 760.0)
+    let w = ui.Scene.new<Msg>(w_pt, h_pt)
     // Render two frames so host text measurements settle before saving PNG.
     for _ in 0..2u64 {
-        layout_edit_field(mut state, sh.host_handle(), 1040.0)
+        layout_edit_field(mut state, sh.host_handle(), w_pt)
         let kind = w.step_host_with(state, mut sh, draw_deng)
         let _ = sh.present_offscreen(mut w, kind, w.wants_frame())
     }
@@ -249,6 +399,10 @@ priv fn on_host(mut h: HostState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.
                 let .EditText { text } = move msg else { return move cmds }
                 h.app.edit_field.set(text)
                 h.app.corrected_text = h.app.edit_field.value.clone()
+                if h.app.saved {
+                    h.app.saved = false
+                    h.app.saved_path = ""
+                }
                 h.app.error = ""
             }
         }
@@ -258,6 +412,10 @@ priv fn on_host(mut h: HostState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.
                 let action = h.app.edit_field.apply_change(change)
                 if action is .Changed {
                     h.app.corrected_text = h.app.edit_field.value.clone()
+                    if h.app.saved {
+                        h.app.saved = false
+                        h.app.saved_path = ""
+                    }
                     h.app.error = ""
                 }
             }
@@ -280,15 +438,31 @@ priv fn on_host(mut h: HostState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.
             h.app.models_status = ""
         }
         .OpenPalette => {
+            // The filter mounts on the next frame; re-deliver once so the focus
+            // effect runs against a mounted field route.
+            let was_open = h.app.palette_open
             h.app.palette_open = true
             h.app.palette_query = ""
+            if !was_open {
+                cmds.after(std.time.millis(1), .OpenPalette)
+            } else {
+                cmds.focus(pal_query_id())
+            }
         }
         .ClosePalette => {
             h.app.palette_open = false
             h.app.palette_query = ""
         }
         .RequestClear => {
-            if can_clear(h.app) { h.app.clear_open = true }
+            if can_clear(h.app) {
+                let was_open = h.app.clear_open
+                h.app.clear_open = true
+                if !was_open {
+                    cmds.after(std.time.millis(1), .RequestClear)
+                } else {
+                    cmds.focus(clr_cancel_id())
+                }
+            }
         }
         .CancelClear => {
             h.app.clear_open = false
@@ -368,7 +542,8 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
     let last_copy_seq: u64 = 0
 
     while !host.app.quit_requested {
-        layout_edit_field(mut host.app, sh.host_handle(), 1040.0)
+        let vp = w.vp()
+        layout_edit_field(mut host.app, sh.host_handle(), vp.w)
         let kind = w.step_host_with(host, mut sh, draw_host)
         let active = w.wants_frame()
         if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || active {
@@ -522,7 +697,7 @@ pub fn main() -> u8 {
         let opts = parse_cli(std.os.args())
         let project_root = resolve_project_root()
         if !opts.headless_render.is_empty() {
-            return run_headless_render(opts.headless_render, opts.demo_state)
+            return run_headless_render(opts.headless_render, opts.demo_state, opts.demo_w, opts.demo_h)
         }
         if opts.smoke_test {
             return run_smoke_test(opts, project_root)
