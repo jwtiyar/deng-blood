@@ -21,10 +21,25 @@ jobs:
         id: check
         env:
           AGENTRUN_API_KEY: ${{ secrets.AGENTRUN_API_KEY }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           if [[ -z "${AGENTRUN_API_KEY}" ]]; then
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::AGENTRUN_API_KEY secret is not configured; skipping AgentRun PR review."
+            if [[ "${IS_FORK}" == "true" ]]; then
+              echo "::warning::AgentRun PR review skipped for fork PR: fork PRs cannot access AGENTRUN_API_KEY. Run manually or approve review on a trusted branch."
+              {
+                echo "### AgentRun PR Review Skipped"
+                echo ""
+                echo "Fork-originated PRs do not have access to \`AGENTRUN_API_KEY\`, so automated review did not run. Run the review manually or approve review on a trusted branch."
+              } >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::AGENTRUN_API_KEY secret is not configured; skipping AgentRun PR review."
+              {
+                echo "### AgentRun PR Review Skipped"
+                echo ""
+                echo "\`AGENTRUN_API_KEY\` secret is not configured for this repository, so automated review did not run."
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
@@ -127,11 +142,19 @@ jobs:
             echo "::error::AgentRun review returned no final answer."
             exit 1
           fi
+          MARKER="<!-- agentrun-pr-review -->"
           {
+            echo "$MARKER"
             echo "### AgentRun PR Review (\`${HEAD_SHA::7}\`)"
             echo ""
             cat /tmp/review.md
           } > /tmp/comment.md
 
           cat /tmp/comment.md >> "$GITHUB_STEP_SUMMARY"
-          gh pr comment "$PR_NUMBER" --body-file /tmp/comment.md
+          EXISTING_ID="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            | jq -rs --arg marker "$MARKER" '[.[][] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains($marker))) | .id] | last // empty')"
+          if [[ -n "$EXISTING_ID" ]]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" -F body=@/tmp/comment.md
+          else
+            gh pr comment "$PR_NUMBER" --body-file /tmp/comment.md
+          fi

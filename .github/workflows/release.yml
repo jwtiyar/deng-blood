@@ -45,7 +45,7 @@ jobs:
               src,
           )
           matches = re.findall(
-              r'\bpub\s+fn\s+app_version\s*\(\s*\)\s*->\s*str\s*\{\s*"([^"]+)"\s*\}',
+              r'\bpub\s+fn\s+app_version\s*\(\s*\)\s*->\s*str\s*\{\s*(?:return\s+)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))\s*;?\s*\}',
               cleaned,
           )
           expected = os.environ["VERSION"]
@@ -53,9 +53,22 @@ jobs:
               sys.exit(
                   f"::error::Expected exactly 1 app_version() definition in app/state.blood, found {len(matches)}"
               )
-          if matches[0] != expected:
+          literal, const_name = matches[0]
+          if literal:
+              actual = literal
+          else:
+              const_matches = re.findall(
+                  rf'\bconst\s+{re.escape(const_name)}\s*(?::\s*str\s*)?=\s*"([^"]+)"',
+                  cleaned,
+              )
+              if len(const_matches) != 1:
+                  sys.exit(
+                      f"::error::Expected exactly 1 const {const_name} definition in app/state.blood, found {len(const_matches)}"
+                  )
+              actual = const_matches[0]
+          if actual != expected:
               sys.exit(
-                  f"::error::app_version() returns {matches[0]!r}, expected tag {expected!r}"
+                  f"::error::app_version() returns {actual!r}, expected tag {expected!r}"
               )
           print(f"Verified app_version() == {expected}")
           PY
