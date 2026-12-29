@@ -150,6 +150,12 @@ jobs:
             cat /tmp/review.md
           } > /tmp/comment.md
 
+          CURRENT_HEAD="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid -q .headRefOid)"
+          if [[ "$CURRENT_HEAD" != "$HEAD_SHA" ]]; then
+            echo "::notice::PR #${PR_NUMBER} head moved (${HEAD_SHA::7} -> ${CURRENT_HEAD::7}); skipping stale review comment."
+            exit 0
+          fi
+
           cat /tmp/comment.md >> "$GITHUB_STEP_SUMMARY"
           EXISTING_ID="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
             | jq -rs --arg marker "$MARKER" '[.[][] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains($marker))) | .id] | last // empty')"

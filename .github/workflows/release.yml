@@ -39,13 +39,23 @@ jobs:
           import os, re, sys
 
           src = open("app/state.blood", encoding="utf-8").read()
+          strings: list[str] = []
+
+          def _mask(m: re.Match[str]) -> str:
+              tok = m.group(0)
+              if tok.startswith('"'):
+                  idx = len(strings)
+                  strings.append(tok[1:-1])
+                  return f"__STR_{idx}__"
+              return " "
+
           cleaned = re.sub(
               r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/',
-              lambda m: m.group(0) if m.group(0).startswith('"') else " ",
+              _mask,
               src,
           )
           matches = re.findall(
-              r'\bpub\s+fn\s+app_version\s*\(\s*\)\s*->\s*str\s*\{\s*(?:return\s+)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))\s*;?\s*\}',
+              r'(?m)^pub\s+fn\s+app_version\s*\(\s*\)\s*->\s*str\s*\{\s*(?:return\s+)?(__STR_\d+__|[A-Za-z_][A-Za-z0-9_]*)\s*;?\s*\}',
               cleaned,
           )
           expected = os.environ["VERSION"]
@@ -53,19 +63,19 @@ jobs:
               sys.exit(
                   f"::error::Expected exactly 1 app_version() definition in app/state.blood, found {len(matches)}"
               )
-          literal, const_name = matches[0]
-          if literal:
-              actual = literal
+          ret = matches[0]
+          if ret.startswith("__STR_"):
+              actual = strings[int(ret[6:-2])]
           else:
               const_matches = re.findall(
-                  rf'\bconst\s+{re.escape(const_name)}\s*(?::\s*str\s*)?=\s*"([^"]+)"',
+                  rf'(?m)^(?:pub\s+)?const\s+{re.escape(ret)}\s*(?::\s*str\s*)?=\s*(__STR_\d+__)',
                   cleaned,
               )
               if len(const_matches) != 1:
                   sys.exit(
-                      f"::error::Expected exactly 1 const {const_name} definition in app/state.blood, found {len(const_matches)}"
+                      f"::error::Expected exactly 1 const {ret} definition in app/state.blood, found {len(const_matches)}"
                   )
-              actual = const_matches[0]
+              actual = strings[int(const_matches[0][6:-2])]
           if actual != expected:
               sys.exit(
                   f"::error::app_version() returns {actual!r}, expected tag {expected!r}"
