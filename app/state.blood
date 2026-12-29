@@ -253,7 +253,6 @@ pub fn apply_action(
         .OpenModels => {
             s.models_open = true
             s.models_status = ""
-            s.models_list = list_models(s.models_dir, s.asr_root)
         }
         .CloseModels => {
             s.models_open = false

@@ -33,6 +33,10 @@ extern service NativeC {
     fn deng_asr_copy_error(mut out: [u8]) -> u64 = "deng_asr_copy_error"
     fn deng_asr_close() = "deng_asr_close"
     fn deng_pick_model_path(dir_mode: i32, mut out: [u8]) -> i64 = "deng_pick_model_path"
+    fn deng_pick_model_start(dir_mode: i32) -> i32 = "deng_pick_model_start"
+    fn deng_pick_model_status() -> i32 = "deng_pick_model_status"
+    fn deng_pick_model_take(mut out: [u8]) -> i64 = "deng_pick_model_take"
+    fn deng_validate_gguf_header(path: [u8]) -> i32 = "deng_validate_gguf_header"
 }
 
 pub enum BridgeError {
@@ -76,6 +80,29 @@ pub fn pick_model_path(dir_mode: bool) -> Option<str> needs { NativeC } {
     if got <= 0 { return .None }
     let view_bytes: [u8] = std.buf.slice_u8(raw, 0u64, got.to_u64())
     .Some(bytes_to_str_lossy(view_bytes, got.to_u64()))
+}
+
+pub fn pick_model_start(dir_mode: bool) -> i32 needs { NativeC } {
+    NativeC.deng_pick_model_start(if dir_mode { 1 } else { 0 })
+}
+
+pub fn pick_model_status() -> i32 needs { NativeC } {
+    NativeC.deng_pick_model_status()
+}
+
+pub fn pick_model_take() -> Option<str> needs { NativeC } {
+    let raw: buf<u8> = std.buf.filled<u8>(4096u64, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut raw, 0u64, 4096u64)
+        NativeC.deng_pick_model_take(mut dst)
+    }
+    if got <= 0 { return .None }
+    let view_bytes: [u8] = std.buf.slice_u8(raw, 0u64, got.to_u64())
+    .Some(bytes_to_str_lossy(view_bytes, got.to_u64()))
+}
+
+pub fn validate_gguf_header_fast(path: str) -> bool needs { NativeC } {
+    NativeC.deng_validate_gguf_header(std.bytes.of_str(path).view_of()) == 1
 }
 
 pub layer LiveAudio: AudioIO needs { NativeC } {

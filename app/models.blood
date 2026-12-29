@@ -67,19 +67,9 @@ priv fn read_u64_le(b: [u8], off: u64) -> u64 {
     lo | (hi << 32)
 }
 
-pub fn validate_gguf_header(path: str) -> bool needs { std.sys.Fs } {
+pub fn validate_gguf_header(path: str) -> bool needs { NativeC } {
     if !ends_with_gguf(path) { return false }
-    if check_regular_file(path).is_none() { return false }
-    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return false } }
-    if data.len() < 16 { return false }
-    let s = data.view_of()
-    if s[0] != 0x47u8 || s[1] != 0x47u8 || s[2] != 0x55u8 || s[3] != 0x46u8 {
-        return false
-    }
-    let version = read_u32_le(s, 4)
-    if version != 2u32 && version != 3u32 { return false }
-    let tensors = read_u64_le(s, 8)
-    tensors > 0u64
+    validate_gguf_header_fast(path)
 }
 
 priv fn inspect_checkpoint(dir_path: str, name: str) -> Option<Checkpoint> needs { std.sys.Fs } {
@@ -117,7 +107,7 @@ pub fn find_latest_checkpoint(asr_root: str) -> Checkpoint needs { std.sys.Fs } 
     }
 }
 
-pub fn resolve_checkpoint(explicit: Option<str>, asr_root: str) -> Checkpoint needs { std.sys.Fs } fails { ModelError } {
+pub fn resolve_checkpoint(explicit: Option<str>, asr_root: str) -> Checkpoint needs { std.sys.Fs, NativeC } fails { ModelError } {
     match explicit {
         .None => find_latest_checkpoint(asr_root)?
         .Some(p) => {
@@ -136,7 +126,7 @@ pub fn resolve_checkpoint(explicit: Option<str>, asr_root: str) -> Checkpoint ne
     }
 }
 
-priv fn scan_models_dir(dir: str, managed: bool, ct2_prefix: str, mut out: Vec<ModelEntry>) needs { std.sys.Fs } {
+priv fn scan_models_dir(dir: str, managed: bool, ct2_prefix: str, mut out: Vec<ModelEntry>) needs { std.sys.Fs, NativeC } {
     let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
     for entry in entries {
         if entry.name.starts_with(".") { continue }
@@ -154,7 +144,7 @@ priv fn scan_models_dir(dir: str, managed: bool, ct2_prefix: str, mut out: Vec<M
     }
 }
 
-pub fn list_models(models_dir: str, asr_root: str) -> Vec<ModelEntry> needs { std.sys.Fs } {
+pub fn list_models(models_dir: str, asr_root: str) -> Vec<ModelEntry> needs { std.sys.Fs, NativeC } {
     let out: Vec<ModelEntry> = []
     scan_models_dir(models_dir, true, "", mut out)
     if !asr_root.is_empty() && asr_root != models_dir {
@@ -165,7 +155,7 @@ pub fn list_models(models_dir: str, asr_root: str) -> Vec<ModelEntry> needs { st
     move out
 }
 
-pub fn import_model(src_path: str, models_dir: str) -> ModelEntry needs { std.sys.Fs } fails { ModelError } {
+pub fn import_model(src_path: str, models_dir: str) -> ModelEntry needs { std.sys.Fs, NativeC } fails { ModelError } {
     let clean_src = src_path.trim()
     if clean_src.is_empty() {
         fail ModelError.Invalid { detail: "Enter a CTranslate2 folder path or a .gguf file path." }
@@ -244,7 +234,7 @@ pub fn delete_managed_model(path: str, models_dir: str, active_path: str) needs 
     fail ModelError.Invalid { detail: "Refusing to delete non-regular entry: ${path}" }
 }
 
-pub fn load_active_model_path(data_dir: str) -> Option<str> needs { std.sys.Fs } {
+pub fn load_active_model_path(data_dir: str) -> Option<str> needs { std.sys.Fs, NativeC } {
     let cfg = std.path.join(data_dir, "active_model.txt")
     let bytes = std.sys.Fs.read(cfg) catch { _ => { return .None } }
     let raw = std.text.from_utf8_slice(bytes.view_of()) catch { _ => { return .None } }
@@ -321,7 +311,7 @@ test "ignores symlinked checkpoint directory" {
 }
 
 test "validates GGUF header, imports models, lists CT2 and GGUF, and guards delete" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, NativeC } {
         let tmp = std.r#test.TempDir.with_prefix("deng-gguf-")?
         defer tmp.close_quiet()
         let root = tmp.path()

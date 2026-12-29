@@ -797,9 +797,104 @@ uint64_t deng_asr_copy_error(uint8_t *out, size_t cap) {
 
 // Opens a native Linux file/folder chooser via zenity (no shell).
 // dir_mode=0 picks a .gguf file; dir_mode=1 picks a CTranslate2 directory.
-// Returns path byte length (>0), 0 if cancelled, or -1 if dialog failed/unavailable.
-int64_t deng_pick_model_path(int32_t dir_mode, uint8_t *out, size_t cap) {
-    if (!out || cap == 0) return -1;
+// Fast 16-byte GGUF header validator (never reads the whole model into RAM).
+int32_t deng_validate_gguf_header(const uint8_t *path_ptr, size_t path_len) {
+    char *path = dup_slice(path_ptr, path_len);
+    if (!path) return 0;
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        free(path);
+        return 0;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    free(path);
+    if (fd < 0) return 0;
+    uint8_t hdr[16];
+    size_t got = 0;
+    while (got < sizeof(hdr)) {
+        ssize_t r = read(fd, hdr + got, sizeof(hdr) - got);
+        if (r > 0) {
+            got += (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(fd);
+    if (got < 16) return 0;
+    if (hdr[0] != 'G' || hdr[1] != 'G' || hdr[2] != 'U' || hdr[3] != 'F') return 0;
+    uint32_t version = (uint32_t)hdr[4]
+        | ((uint32_t)hdr[5] << 8)
+        | ((uint32_t)hdr[6] << 16)
+        | ((uint32_t)hdr[7] << 24);
+    if (version != 2 && version != 3) return 0;
+    uint64_t tensors = 0;
+    for (int i = 0; i < 8; i++) {
+        tensors |= ((uint64_t)hdr[8 + i]) << (i * 8);
+    }
+    return tensors > 0 ? 1 : 0;
+}
+
+static pthread_mutex_t g_pick_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int32_t g_pick_state = 0; // 0=idle, 1=running, 2=ready, 3=cancelled/error
+static int32_t g_pick_dir_mode = 0;
+static char g_pick_path[4096];
+static size_t g_pick_len = 0;
+
+struct PickJob {
+    int read_fd;
+    pid_t pid;
+    int32_t dir_mode;
+};
+
+static void *pick_thread_main(void *arg) {
+    struct PickJob *job = (struct PickJob *)arg;
+    char buf[4096];
+    size_t total = 0;
+    while (total < sizeof(buf)) {
+        ssize_t r = read(job->read_fd, buf + total, sizeof(buf) - total);
+        if (r > 0) {
+            total += (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(job->read_fd);
+
+    int status = 0;
+    while (waitpid(job->pid, &status, 0) < 0 && errno == EINTR) {}
+    int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (ok) {
+        while (total > 0 && (buf[total - 1] == '\n' || buf[total - 1] == '\r')) {
+            total--;
+        }
+        // If the user picked a CTranslate2 folder's model.bin, return its parent directory.
+        if (!job->dir_mode && total > 10 && memcmp(buf + total - 10, "/model.bin", 10) == 0) {
+            total -= 10;
+        }
+    }
+
+    pthread_mutex_lock(&g_pick_mu);
+    if (ok && total > 0) {
+        memcpy(g_pick_path, buf, total);
+        g_pick_len = total;
+        atomic_store_explicit(&g_pick_state, 2, memory_order_release);
+    } else {
+        g_pick_len = 0;
+        atomic_store_explicit(&g_pick_state, 3, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_pick_mu);
+    free(job);
+    return NULL;
+}
+
+int32_t deng_pick_model_start(int32_t dir_mode) {
+    int32_t cur = atomic_load_explicit(&g_pick_state, memory_order_acquire);
+    if (cur == 1) return 1; // already open
+
     int pfd[2];
     if (pipe(pfd) != 0) return -1;
 
@@ -842,32 +937,61 @@ int64_t deng_pick_model_path(int32_t dir_mode, uint8_t *out, size_t cap) {
     }
 
     close(pfd[1]);
-    size_t total = 0;
-    while (total < cap) {
-        ssize_t r = read(pfd[0], out + total, cap - total);
-        if (r > 0) {
-            total += (size_t)r;
-        } else if (r < 0 && errno == EINTR) {
-            continue;
-        } else {
-            break;
-        }
+    struct PickJob *job = (struct PickJob *)malloc(sizeof(struct PickJob));
+    if (!job) {
+        close(pfd[0]);
+        kill(pid, SIGTERM);
+        waitpid(pid, NULL, 0);
+        return -1;
     }
-    close(pfd[0]);
+    job->read_fd = pfd[0];
+    job->pid = pid;
+    job->dir_mode = dir_mode;
 
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (!WIFEXITED(status)) return -1;
-    int code = WEXITSTATUS(status);
-    if (code == 127) return -1;
-    if (code != 0) return 0; // cancelled
+    pthread_mutex_lock(&g_pick_mu);
+    g_pick_dir_mode = dir_mode;
+    g_pick_len = 0;
+    atomic_store_explicit(&g_pick_state, 1, memory_order_release);
+    pthread_mutex_unlock(&g_pick_mu);
 
-    while (total > 0 && (out[total - 1] == '\n' || out[total - 1] == '\r')) {
-        total--;
+    pthread_t th;
+    if (pthread_create(&th, NULL, pick_thread_main, job) != 0) {
+        close(pfd[0]);
+        free(job);
+        kill(pid, SIGTERM);
+        waitpid(pid, NULL, 0);
+        atomic_store_explicit(&g_pick_state, 0, memory_order_release);
+        return -1;
     }
-    // If the user picked a CTranslate2 folder's model.bin, return its parent directory.
-    if (!dir_mode && total > 10 && memcmp(out + total - 10, "/model.bin", 10) == 0) {
-        total -= 10;
+    pthread_detach(th);
+    return 0;
+}
+
+int32_t deng_pick_model_status(void) {
+    return atomic_load_explicit(&g_pick_state, memory_order_acquire);
+}
+
+int64_t deng_pick_model_take(uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    pthread_mutex_lock(&g_pick_mu);
+    int32_t st = atomic_load_explicit(&g_pick_state, memory_order_acquire);
+    int64_t n = 0;
+    if (st == 2) {
+        n = (int64_t)(g_pick_len < cap ? g_pick_len : cap);
+        memcpy(out, g_pick_path, (size_t)n);
     }
-    return (int64_t)total;
+    g_pick_len = 0;
+    atomic_store_explicit(&g_pick_state, 0, memory_order_release);
+    pthread_mutex_unlock(&g_pick_mu);
+    return n;
+}
+
+// Synchronous compatibility wrapper.
+int64_t deng_pick_model_path(int32_t dir_mode, uint8_t *out, size_t cap) {
+    if (deng_pick_model_start(dir_mode) < 0) return -1;
+    while (deng_pick_model_status() == 1) {
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
+        nanosleep(&ts, NULL);
+    }
+    return deng_pick_model_take(out, cap);
 }

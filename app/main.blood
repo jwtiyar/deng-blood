@@ -197,7 +197,7 @@ priv fn run_headless_render(out_path: str, demo_kind: str) -> u8 needs { ui.Wind
     0u8
 }
 
-priv fn run_smoke_test(opts: CliOpts, project_root: str) -> u8 needs { Asr, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn run_smoke_test(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Asr, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let asr_root = resolve_asr_root(opts.asr_root, project_root)
     let explicit: Option<str> = if opts.model_dir.is_empty() { .None } else { .Some(opts.model_dir.clone()) }
     let ckpt = resolve_checkpoint(explicit, asr_root) catch { e => {
@@ -378,11 +378,15 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
             let _ = sh.clipboard_write(host.app.pending_copy)
             last_copy_seq = host.app.copy_seq
         }
-        let wait_ms: u64 = match host.app.phase {
-            .Loading => 16u64
-            .Recording => 16u64
-            .Transcribing => 16u64
-            _ => 80u64
+        let wait_ms: u64 = if pick_model_status() == 1 {
+            16u64
+        } else {
+            match host.app.phase {
+                .Loading => 16u64
+                .Recording => 16u64
+                .Transcribing => 16u64
+                _ => 80u64
+            }
         }
         let alive = {
             let slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
@@ -394,62 +398,36 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
             let queued = std.mem.replace(mut host.inbox, [])
             for msg in move queued {
                 match msg {
+                    .OpenModels => {
+                        host.app.models_open = true
+                        host.app.models_status = ""
+                        host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
+                    }
                     .ModelsBrowseGguf => {
-                        match pick_model_path(false) {
-                            .Some(picked) => {
-                                host.app.models_path_input = picked.clone()
-                                let imported = import_model(picked, host.app.models_dir) catch { e => {
-                                    host.app.models_status = match e {
-                                        ModelError.NotFound { detail } => detail
-                                        ModelError.Invalid { detail } => detail
-                                    }
-                                    continue
-                                } }
-                                host.app.models_status = "Imported ${imported.name}."
-                                host.app.models_path_input = ""
-                                host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
-                            }
-                            .None => {}
-                        }
+                        let _ = pick_model_start(false)
                     }
                     .ModelsBrowseCt2 => {
-                        match pick_model_path(true) {
-                            .Some(picked) => {
-                                host.app.models_path_input = picked.clone()
-                                let imported = import_model(picked, host.app.models_dir) catch { e => {
-                                    host.app.models_status = match e {
-                                        ModelError.NotFound { detail } => detail
-                                        ModelError.Invalid { detail } => detail
-                                    }
-                                    continue
-                                } }
-                                host.app.models_status = "Imported ${imported.name}."
-                                host.app.models_path_input = ""
-                                host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
-                            }
-                            .None => {}
-                        }
+                        let _ = pick_model_start(true)
                     }
                     .ModelsImport => {
                         let target_path = host.app.models_path_input.trim()
-                        let resolved = if target_path.is_empty() {
-                            match pick_model_path(false) {
-                                .Some(picked) => picked
-                                .None => { continue }
+                        if target_path.is_empty() {
+                            let rc = pick_model_start(false)
+                            if rc < 0 {
+                                host.app.models_status = "Could not open file picker (is zenity installed?)."
                             }
                         } else {
-                            target_path
+                            let imported = import_model(target_path, host.app.models_dir) catch { e => {
+                                host.app.models_status = match e {
+                                    ModelError.NotFound { detail } => detail
+                                    ModelError.Invalid { detail } => detail
+                                }
+                                continue
+                            } }
+                            host.app.models_status = "Imported ${imported.name}."
+                            host.app.models_path_input = ""
+                            host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
                         }
-                        let imported = import_model(resolved, host.app.models_dir) catch { e => {
-                            host.app.models_status = match e {
-                                ModelError.NotFound { detail } => detail
-                                ModelError.Invalid { detail } => detail
-                            }
-                            continue
-                        } }
-                        host.app.models_status = "Imported ${imported.name}."
-                        host.app.models_path_input = ""
-                        host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
                     }
                     .ModelsDelete { path } => {
                         let ok = try delete_managed_model(path, host.app.models_dir, host.app.active_model_path)
@@ -501,6 +479,30 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
                 }
             }
             needs_redraw = true
+        }
+        let pick_st = pick_model_status()
+        if pick_st == 2 || pick_st == 3 {
+            let picked_opt = pick_model_take()
+            match picked_opt {
+                .Some(picked) => {
+                    let imported_res: Result<ModelEntry, ModelError> = try { Result.Ok(import_model(picked, host.app.models_dir)?) } catch { e => Result.Err(e) }
+                    match imported_res {
+                        .Ok(imported) => {
+                            host.app.models_status = "Imported ${imported.name}."
+                            host.app.models_path_input = ""
+                            host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
+                        }
+                        .Err(e) => {
+                            host.app.models_status = match e {
+                                ModelError.NotFound { detail } => detail
+                                ModelError.Invalid { detail } => detail
+                            }
+                        }
+                    }
+                    needs_redraw = true
+                }
+                .None => {}
+            }
         }
         let prev_phase = host.app.phase
         let prev_notice = host.app.notice.clone()
