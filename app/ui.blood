@@ -400,6 +400,8 @@ priv fn draw_transport_rail(s: DengState, mut v: ui.View<Msg>) {
     let replay_st = action_btn_style(mut v, can_replay(s), false, false)
     let copy_st = action_btn_style(mut v, can_copy(s), false, false)
     let save_st = action_btn_style(mut v, can_save(s), false, false)
+    let save_label = if s.saved { "Saved" } else { "Save Sample  ·  Ctrl+S" }
+    if s.saved && can_save(s) { save_label = "Save Again  ·  Ctrl+S" }
     let clear_st = action_btn_style(mut v, can_clear(s), false, true)
 
     let sw_track_st = v.style(ui.Style {
@@ -430,7 +432,7 @@ priv fn draw_transport_rail(s: DengState, mut v: ui.View<Msg>) {
             v.button_box("btn_replay", "Replay", .Fill, .Fixed { pt: 36.0 }, replay_st, .Replay)
             v.button_box("btn_copy", "Copy", .Fill, .Fixed { pt: 36.0 }, copy_st, .Copy)
         }
-        v.button_box("btn_save", if s.saved { "Saved" } else { "Save Sample  ·  Ctrl+S" }, .Fill, .Fixed { pt: 38.0 }, save_st, .SaveSample)
+        v.button_box("btn_save", save_label, .Fill, .Fixed { pt: 38.0 }, save_st, .SaveSample)
         v.button_box("btn_clear", "Clear Take", .Fill, .Fixed { pt: 36.0 }, clear_st, .RequestClear)
 
         v.rect("tr_div", ui.Box { h: .Fixed { pt: 1.0 }, style: div_st })

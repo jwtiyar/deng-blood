@@ -165,6 +165,73 @@ pub fn save_sample(
     SampleSave { filename, relative_path: rel, total: prev_total + 1 }
 }
 
+/// Update one saved sample's corrected sentence in place, leaving its WAV untouched.
+pub fn override_sample(
+    data_dir: str,
+    relative_path: str,
+    sentence: str,
+) -> SampleSave needs { std.sys.Fs } fails { SampleError } {
+    if relative_path.is_empty() || relative_path.contains("\t") || has_control(relative_path) {
+        fail SampleError.Failed { detail: "Saved sample path is invalid." }
+    }
+    if !relative_path.starts_with("clips/") || relative_path.len() <= 6u64 {
+        fail SampleError.Failed { detail: "Saved sample path is invalid." }
+    }
+    let norm_sentence = normalize_kurdish(sentence)
+    if norm_sentence.is_empty() || has_control(norm_sentence) {
+        fail SampleError.Failed { detail: "Corrected transcript is required." }
+    }
+
+    let root_st = std.sys.Fs.stat(data_dir) catch { std.sys.IoError { .. } => {
+        fail SampleError.Failed { detail: "Sample dataset folder is unavailable." }
+    } }
+    if !(root_st.kind is .Dir) {
+        fail SampleError.Failed { detail: "Sample dataset folder must be a real directory." }
+    }
+
+    let meta_path = std.path.join(data_dir, "metadata.tsv")
+    let meta_st = std.sys.Fs.stat(meta_path) catch { std.sys.IoError { .. } => {
+        fail SampleError.Failed { detail: "Could not read metadata.tsv." }
+    } }
+    if !(meta_st.kind is .File) {
+        fail SampleError.Failed { detail: "metadata.tsv must be a regular file." }
+    }
+    let existing = std.sys.Fs.read_text(meta_path) catch { _ => {
+        fail SampleError.Failed { detail: "Could not read metadata.tsv." }
+    } }
+    let total = validate_metadata(existing)?
+
+    let next_meta = HEADER.clone()
+    let found: u64 = 0
+    let body = existing[HEADER.len()..existing.len() - 1].clone()
+    for line in body.split("\n") {
+        let cols = line.split("\t")
+        let row = line
+        if cols[0] == relative_path {
+            found += 1
+            row = "${cols[0]}\t${norm_sentence}\t${cols[2]}\t${cols[3]}"
+        }
+        next_meta.push("${row}\n")
+    }
+    if found != 1 {
+        fail SampleError.Failed { detail: "Saved sample is no longer in metadata.tsv." }
+    }
+
+    let wav_st = std.sys.Fs.stat(std.path.join(data_dir, relative_path)) catch { std.sys.IoError { .. } => {
+        fail SampleError.Failed { detail: "Saved sample audio is missing." }
+    } }
+    if !(wav_st.kind is .File) {
+        fail SampleError.Failed { detail: "Saved sample audio must be a regular file." }
+    }
+
+    std.sys.Fs.write_atomic(meta_path, next_meta) catch { std.sys.IoError { .. } => {
+        fail SampleError.Failed { detail: "Could not update metadata.tsv." }
+    } }
+
+    let filename = relative_path["clips/".len()..relative_path.len()].clone()
+    SampleSave { filename, relative_path: relative_path.clone(), total }
+}
+
 test "writes WAV and four-column metadata with sequential numbering" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.r#test.TempDir.with_prefix("deng-samples-")?
@@ -208,5 +275,95 @@ test "rejects malformed existing metadata without writing WAV" {
         assert failed
         let clips = std.sys.Fs.list(std.path.join(root, "clips"))?
         assert clips.is_empty()
+    }
+}
+
+test "override_sample updates the saved sentence in place" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-override-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        let pcm: Vec<f32> = []
+        for _ in 0..16000u64 { pcm.push(0.1) }
+
+        let _ = save_sample(root, pcm.view_of(), "دەباشە بڕۆ", "دەم ئەسر") catch { _ => { assert false; return } }
+        let _ = save_sample(root, pcm.view_of(), "سڵاو", "سڵاو") catch { _ => { assert false; return } }
+        let wav_before = std.sys.Fs.read(std.path.join(root, "clips/0001.wav"))?
+
+        let upd = override_sample(root, "clips/0001.wav", "چاککراو") catch { _ => { assert false; return } }
+        assert upd.filename == "0001.wav" && upd.relative_path == "clips/0001.wav" && upd.total == 2
+
+        let wav_after = std.sys.Fs.read(std.path.join(root, "clips/0001.wav"))?
+        assert wav_before.len() == wav_after.len()
+
+        let meta = std.sys.Fs.read_text(std.path.join(root, "metadata.tsv"))?
+        assert meta.contains("clips/0001.wav\tچاککراو\t1.00\tدەم ئەسر\n")
+        assert meta.contains("clips/0002.wav\tسڵاو\t1.00\tسڵاو\n")
+        assert !meta.contains("دەباشە")
+    }
+}
+
+test "override_sample fails when the saved row is missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-override-missing-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        let pcm: Vec<f32> = []
+        for _ in 0..16000u64 { pcm.push(0.1) }
+        let _ = save_sample(root, pcm.view_of(), "hi", "hi") catch { _ => { assert false; return } }
+        let before = std.sys.Fs.read_text(std.path.join(root, "metadata.tsv"))?
+
+        let failed = false
+        let _ = override_sample(root, "clips/9999.wav", "x") catch { SampleError.Failed { .. } => {
+            failed = true
+            SampleSave { filename: "", relative_path: "", total: 0 }
+        } }
+        assert failed
+        let after = std.sys.Fs.read_text(std.path.join(root, "metadata.tsv"))?
+        assert after == before
+    }
+}
+
+test "override_sample fails when the saved wav is missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-override-nowav-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        let pcm: Vec<f32> = []
+        for _ in 0..16000u64 { pcm.push(0.1) }
+        let _ = save_sample(root, pcm.view_of(), "hi", "hi") catch { _ => { assert false; return } }
+        let before = std.sys.Fs.read_text(std.path.join(root, "metadata.tsv"))?
+        std.sys.Fs.remove(std.path.join(root, "clips/0001.wav")) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let failed = false
+        let _ = override_sample(root, "clips/0001.wav", "fixed") catch { SampleError.Failed { .. } => {
+            failed = true
+            SampleSave { filename: "", relative_path: "", total: 0 }
+        } }
+        assert failed
+        let after = std.sys.Fs.read_text(std.path.join(root, "metadata.tsv"))?
+        assert after == before
+    }
+}
+
+test "override_sample rejects paths outside the clips folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-override-badpath-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        let pcm: Vec<f32> = []
+        for _ in 0..16000u64 { pcm.push(0.1) }
+        let _ = save_sample(root, pcm.view_of(), "hi", "hi") catch { _ => { assert false; return } }
+
+        let failed = false
+        let _ = override_sample(root, "metadata.tsv", "x") catch { SampleError.Failed { .. } => {
+            failed = true
+            SampleSave { filename: "", relative_path: "", total: 0 }
+        } }
+        assert failed
     }
 }

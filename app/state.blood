@@ -66,6 +66,7 @@ pub struct DengState {
     pub edit_field: ui.TextField = ui.TextField {}
     pub saved: bool = false
     pub saved_path: str = ""
+    pub saved_sentence: str = ""
     pub notice: str = "Loading model…"
     pub error: str = ""
     pub palette_open: bool = false
@@ -122,7 +123,10 @@ pub fn can_copy(s: DengState) -> bool {
 }
 
 pub fn can_save(s: DengState) -> bool {
-    (s.phase is .Review) && !s.saved && !s.corrected_text.trim().is_empty() && !s.raw_text.trim().is_empty()
+    (s.phase is .Review)
+        && !s.corrected_text.trim().is_empty()
+        && !s.raw_text.trim().is_empty()
+        && (!s.saved || normalize_kurdish(s.corrected_text) != s.saved_sentence)
 }
 
 pub fn can_clear(s: DengState) -> bool {
@@ -208,6 +212,16 @@ pub fn apply_action(
         }
         .SaveSample => {
             if !can_save(s) { return }
+            if s.saved {
+                let res = override_sample(s.data_dir, s.saved_path, s.corrected_text) catch { SampleError.Failed { detail } => {
+                    s.error = detail
+                    return
+                } }
+                s.saved_sentence = normalize_kurdish(s.corrected_text)
+                s.notice = "Updated ${res.filename} · ${res.total} total"
+                s.error = ""
+                return
+            }
             let samples = AudioIO.copy_samples()
             let res = save_sample(s.data_dir, samples.view_of(), s.corrected_text, s.raw_text) catch { SampleError.Failed { detail } => {
                 s.error = detail
@@ -215,6 +229,7 @@ pub fn apply_action(
             } }
             s.saved = true
             s.saved_path = res.relative_path
+            s.saved_sentence = normalize_kurdish(s.corrected_text)
             s.notice = "Saved ${res.filename} · ${res.total} total"
             s.error = ""
         }
@@ -229,6 +244,7 @@ pub fn apply_action(
             s.edit_field.set("")
             s.saved = false
             s.saved_path = ""
+            s.saved_sentence = ""
             s.has_cpu = false
             s.duration_s = 0.0
             s.elapsed_s = 0.0
@@ -431,5 +447,34 @@ test "state machine records, transcribes with Sorani cleanup, edits, saves, and 
         apply_action(mut s, .RequestClear)
         apply_action(mut s, .ConfirmClear)
         assert (s.phase is .Idle) && s.raw_text.is_empty()
+    }
+}
+
+test "state machine saves again to override the saved sample" {
+    provide { FakeAudio, FakeAsr, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-state-again-")?
+        defer tmp.close_quiet()
+
+        let s = DengState { phase: .Idle, model_name: "ct2-ckb", data_dir: tmp.path(), notice: "Ready" }
+        apply_action(mut s, .RecordToggle)
+        apply_action(mut s, .RecordToggle)
+        apply_action(mut s, .PollTick)
+        assert s.phase is .Review
+
+        apply_action(mut s, .EditText { text: "یەکەم" })
+        apply_action(mut s, .SaveSample)
+        assert s.saved && s.saved_path == "clips/0001.wav"
+        assert !can_save(s)
+
+        apply_action(mut s, .EditText { text: "دووەم" })
+        assert can_save(s)
+
+        apply_action(mut s, .SaveSample)
+        assert s.saved && s.saved_path == "clips/0001.wav"
+        assert !can_save(s)
+
+        let meta = std.sys.Fs.read_text(std.path.join(tmp.path(), "metadata.tsv"))?
+        assert meta.contains("clips/0001.wav\tدووەم\t")
+        assert !meta.contains("یەکەم")
     }
 }
