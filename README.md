@@ -1,8 +1,20 @@
+<p align="center">
+  <img src="desktop/deng.png" width="112" alt="Deng app icon">
+</p>
+
 # deng-blood
 
 `deng-blood` is a Linux desktop dictation app for Sorani Kurdish (`ckb`) written in Blood `0.0.25`. It uses Blood's GPU-accelerated `pkg/ui` (wgpu on Vulkan, Wayland or X11, HarfBuzz, and FreeType) and PortAudio, with an offline `faster-whisper` JSONL worker.
 
 This is a standalone sibling project. The Qt 6 app at `../deng` is unchanged.
+
+## Screenshots
+
+| Idle — ready to record | Review — check and correct |
+|---|---|
+| [![Idle take sheet](docs/screenshots/app-idle.png)](docs/screenshots/app-idle.png) | [![Review take sheet](docs/screenshots/app-review.png)](docs/screenshots/app-review.png) |
+
+Rendered headlessly with `--headless-render` (see [Commands](#commands)).
 
 ## Architecture
 
