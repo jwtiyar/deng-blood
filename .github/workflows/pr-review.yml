@@ -154,8 +154,9 @@ jobs:
             echo "::warning::Could not fetch PR #${PR_NUMBER} head; skipping review."
             exit 0
           fi
-          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-            echo "::notice::PR #${PR_NUMBER} head moved before fetch; skipping stale review."
+          FETCHED_HEAD="$(git rev-parse FETCH_HEAD)"
+          if [[ "${FETCHED_HEAD}" != "${HEAD_SHA}" ]]; then
+            echo "::notice::PR #${PR_NUMBER} head moved (${HEAD_SHA::7} -> ${FETCHED_HEAD::7}); skipping stale review."
             exit 0
           fi
           git diff "${BASE_SHA}...${HEAD_SHA}" -- . \
