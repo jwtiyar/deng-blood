@@ -37,6 +37,7 @@ extern service NativeC {
     fn deng_pick_model_status() -> i32 = "deng_pick_model_status"
     fn deng_pick_model_take(mut out: [u8]) -> i64 = "deng_pick_model_take"
     fn deng_validate_gguf_header(path: [u8]) -> i32 = "deng_validate_gguf_header"
+    fn deng_validate_tzf_header(path: [u8]) -> i32 = "deng_validate_tzf_header"
 }
 
 pub enum BridgeError {
@@ -103,6 +104,10 @@ pub fn pick_model_take() -> Option<str> needs { NativeC } {
 
 pub fn validate_gguf_header_fast(path: str) -> bool needs { NativeC } {
     NativeC.deng_validate_gguf_header(std.bytes.of_str(path).view_of()) == 1
+}
+
+pub fn validate_tzf_header_fast(path: str) -> bool needs { NativeC } {
+    NativeC.deng_validate_tzf_header(std.bytes.of_str(path).view_of()) == 1
 }
 
 pub layer LiveAudio: AudioIO needs { NativeC } {

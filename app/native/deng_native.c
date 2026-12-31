@@ -798,6 +798,31 @@ uint64_t deng_asr_copy_error(uint8_t *out, size_t cap) {
 // Opens a native Linux file/folder chooser via zenity (no shell).
 // dir_mode=0 picks a .gguf file; dir_mode=1 picks a CTranslate2 directory.
 // Fast 16-byte GGUF header validator (never reads the whole model into RAM).
+int32_t deng_validate_tzf_header(const uint8_t *path_ptr, size_t path_len) {
+    char *path = dup_slice(path_ptr, path_len);
+    if (!path) return 0;
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        free(path);
+        return 0;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    free(path);
+    if (fd < 0) return 0;
+    uint8_t hdr[4];
+    size_t got = 0;
+    while (got < sizeof(hdr)) {
+        ssize_t r = read(fd, hdr + got, sizeof(hdr) - got);
+        if (r > 0) got += (size_t)r;
+        else if (r < 0 && errno == EINTR) continue;
+        else break;
+    }
+    close(fd);
+    if (got < 4) return 0;
+    if (hdr[0] != 'T' || hdr[1] != 'Z' || hdr[2] != 'F') return 0;
+    return (hdr[3] >= '1' && hdr[3] <= '9') ? 1 : 0;
+}
+
 int32_t deng_validate_gguf_header(const uint8_t *path_ptr, size_t path_len) {
     char *path = dup_slice(path_ptr, path_len);
     if (!path) return 0;

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Minimal offline ASR JSONL stdio worker for deng-blood.
 
-Supports CTranslate2 directories (faster-whisper) and transcribe.cpp GGUF files
-(via transcribe-cli). Zero HTTP, zero GUI dependencies.
+Supports CTranslate2 directories (faster-whisper), transcribe.cpp GGUF files
+(via transcribe-cli), and TinyASR `.tzf` models (via tinyasr-cli). Zero HTTP,
+zero GUI dependencies.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
 DEFAULT_HOTWORDS = "prompt API commit model chat code file script"
 _GGUF_MAGIC = b"GGUF"
+_TZF_MAGIC = b"TZF"
 
 
 def emit(obj: dict) -> None:
@@ -45,6 +47,32 @@ def find_transcribe_cli() -> Path | None:
     if local.is_file() and os.access(local, os.X_OK):
         return local
     return None
+
+
+def find_tinyasr_cli() -> Path | None:
+    env_bin = os.environ.get("DENG_TINYASR_CLI", "").strip()
+    if env_bin:
+        candidate = Path(env_bin).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which("tinyasr-cli")
+    if found:
+        return Path(found)
+    local = Path.home() / ".local" / "bin" / "tinyasr-cli"
+    if local.is_file() and os.access(local, os.X_OK):
+        return local
+    return None
+
+
+def validate_tzf(model_path: Path) -> Path:
+    resolved = model_path.resolve(strict=True)
+    if resolved.suffix.lower() != ".tzf" or not resolved.is_file():
+        raise RuntimeError(f"Expected a regular .tzf file: {model_path}")
+    with resolved.open("rb") as fh:
+        header = fh.read(4)
+    if len(header) < 4 or header[:3] != _TZF_MAGIC or not (ord("1") <= header[3] <= ord("9")):
+        raise RuntimeError("Invalid TinyASR header (expected TZF1-TZF9)")
+    return resolved
 
 
 def validate_gguf(model_path: Path) -> Path:
@@ -155,20 +183,32 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--tokenizer", type=Path, required=True)
-    parser.add_argument("--format", choices=("auto", "ct2", "gguf"), default="auto")
+    parser.add_argument("--format", choices=("auto", "ct2", "gguf", "tinyasr"), default="auto")
     args = parser.parse_args()
 
     model_path = args.model_dir
-    is_gguf = args.format == "gguf" or (
-        args.format == "auto" and model_path.suffix.lower() == ".gguf"
+    suffix = model_path.suffix.lower()
+    is_tinyasr = args.format == "tinyasr" or (args.format == "auto" and suffix == ".tzf")
+    is_gguf = not is_tinyasr and (
+        args.format == "gguf" or (args.format == "auto" and suffix == ".gguf")
     )
 
     model = None
     gguf_path: Path | None = None
     transcribe_cli: Path | None = None
+    tzf_path: Path | None = None
+    tinyasr_cli: Path | None = None
 
     try:
-        if is_gguf:
+        if is_tinyasr:
+            tzf_path = validate_tzf(model_path)
+            tinyasr_cli = find_tinyasr_cli()
+            if tinyasr_cli is None:
+                raise RuntimeError(
+                    "TinyASR runtime (tinyasr-cli) not found on PATH or DENG_TINYASR_CLI"
+                )
+            emit({"event": "ready", "model": tzf_path.stem, "format": "tinyasr"})
+        elif is_gguf:
             gguf_path = validate_gguf(model_path)
             transcribe_cli = find_transcribe_cli()
             if transcribe_cli is None:
@@ -208,7 +248,35 @@ def main() -> int:
             raw_bytes = pcm_path.read_bytes()
             audio = np.frombuffer(raw_bytes, dtype="<f4")
             started = time.process_time()
-            if is_gguf:
+            if is_tinyasr:
+                assert tzf_path is not None and tinyasr_cli is not None
+                fd, wav_name = tempfile.mkstemp(prefix="deng-tinyasr-", suffix=".wav")
+                os.close(fd)
+                wav_path = Path(wav_name)
+                try:
+                    write_pcm16_wav(wav_path, audio, sample_rate=16000)
+                    proc = subprocess.run(
+                        [
+                            str(tinyasr_cli),
+                            "--model",
+                            str(tzf_path),
+                            "--lang",
+                            os.environ.get("DENG_TINYASR_LANG", "ku-Sorani"),
+                            str(wav_path),
+                        ],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                finally:
+                    wav_path.unlink(missing_ok=True)
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout).strip().splitlines()
+                    msg = detail[-1] if detail else f"exit code {proc.returncode}"
+                    raise RuntimeError(f"tinyasr-cli failed: {msg}")
+                text = extract_transcript_text(proc.stdout)
+            elif is_gguf:
                 assert gguf_path is not None and transcribe_cli is not None
                 fd, wav_name = tempfile.mkstemp(prefix="deng-gguf-", suffix=".wav")
                 os.close(fd)

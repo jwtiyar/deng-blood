@@ -833,7 +833,7 @@ priv fn draw_palette_overlay(s: DengState, mut v: ui.View<Msg>) {
                 draw_palette_item(mut v, PaletteItem { key: "pi_sav", title: "Save Sample", shortcut: "Ctrl+S", action: "save" }, can_save(s), s.palette_query)
                 draw_palette_item(mut v, PaletteItem { key: "pi_hw", title: "Toggle English Dev Hotwords", shortcut: "Ctrl+Shift+H", action: "hotwords" }, !(s.phase is .Loading) && !(s.phase is .Recording) && !(s.phase is .Transcribing), s.palette_query)
                 draw_palette_item(mut v, PaletteItem { key: "pi_clr", title: "Clear Take", shortcut: "Ctrl+Shift+L", action: "clear" }, can_clear(s), s.palette_query)
-                draw_palette_item(mut v, PaletteItem { key: "pi_mod", title: "Manage Models (CT2 / GGUF)", shortcut: "", action: "models" }, !(s.phase is .Recording) && !(s.phase is .Transcribing), s.palette_query)
+                draw_palette_item(mut v, PaletteItem { key: "pi_mod", title: "Manage Models (CT2 / GGUF / TinyASR)", shortcut: "", action: "models" }, !(s.phase is .Recording) && !(s.phase is .Transcribing), s.palette_query)
                 draw_palette_item(mut v, PaletteItem { key: "pi_set", title: "Settings (Sample Folder / Sharing)", shortcut: "", action: "settings" }, !(s.phase is .Recording) && !(s.phase is .Transcribing), s.palette_query)
             }
         }
@@ -892,7 +892,7 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
     v.col("models_overlay", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center, style: backdrop_st }) { mut v =>
         v.col("models_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, gap: 10.0, style: panel_st }) { mut v =>
             v.row("mod_head", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                v.text("mod_title", "MODELS (CT2 / GGUF)", lbl_st)
+                v.text("mod_title", "MODELS (CT2 / GGUF / TINYASR)", lbl_st)
                 v.button_box("mod_close", "Esc", .Hug, .Hug, close_st, .CloseModels)
             }
             v.text_box(
@@ -909,7 +909,11 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
                 for i in 0..s.models_list.len() {
                     let entry = s.models_list[i]
                     let is_active = entry.path == s.active_model_path
-                    let fmt_tag = if entry.format is .Gguf { "GGUF" } else { "CT2" }
+                    let fmt_tag = match entry.format {
+                        .Gguf => "GGUF"
+                        .TinyAsr => "TINYASR"
+                        .Ct2 => "CT2"
+                    }
                     let src_tag = if entry.managed { "imported" } else { "workspace" }
                     v.row("mod_row_${i}", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween, style: row_st }) { mut v =>
                         v.row("mod_info_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>

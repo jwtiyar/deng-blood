@@ -1,10 +1,11 @@
-/// Discovery, validation, import, and deletion for CTranslate2 and transcribe.cpp GGUF models.
+/// Discovery, validation, import, and deletion for CTranslate2, GGUF, and TinyASR (.tzf) models.
 namespace deng_blood
 
 @derive(Copy, Eq)
 pub enum ModelFormat {
     Ct2
     Gguf
+    TinyAsr
 }
 
 pub struct Checkpoint {
@@ -52,6 +53,25 @@ priv fn strip_gguf_ext(name: str) -> str {
 
 priv fn ends_with_gguf(path: str) -> bool {
     path.ends_with(".gguf") || path.ends_with(".GGUF")
+}
+
+priv fn strip_tzf_ext(name: str) -> str {
+    if name.ends_with(".tzf") && name.len() > 4 {
+        name[0..name.len() - 4].clone()
+    } else if name.ends_with(".TZF") && name.len() > 4 {
+        name[0..name.len() - 4].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn ends_with_tzf(path: str) -> bool {
+    path.ends_with(".tzf") || path.ends_with(".TZF")
+}
+
+pub fn validate_tzf_header(path: str) -> bool needs { NativeC } {
+    if !ends_with_tzf(path) { return false }
+    validate_tzf_header_fast(path)
 }
 
 priv fn read_u32_le(b: [u8], off: u64) -> u32 {
@@ -117,6 +137,12 @@ pub fn resolve_checkpoint(explicit: Option<str>, asr_root: str) -> Checkpoint ne
                 }
                 fail ModelError.Invalid { detail: "Invalid GGUF model (expected transcribe.cpp GGUF v2/v3): ${p}" }
             }
+            if ends_with_tzf(p) {
+                if validate_tzf_header(p) {
+                    return Checkpoint { path: p.clone(), name: strip_tzf_ext(leaf_name(p)), modified_ns: 0 }
+                }
+                fail ModelError.Invalid { detail: "Invalid TinyASR model (expected TZF1-TZF9 .tzf file): ${p}" }
+            }
             let leaf = leaf_name(p)
             match inspect_checkpoint(p, leaf) {
                 .Some(ckpt) => move ckpt
@@ -140,6 +166,10 @@ priv fn scan_models_dir(dir: str, managed: bool, ct2_prefix: str, mut out: Vec<M
             if validate_gguf_header(full) {
                 out.push(ModelEntry { name: strip_gguf_ext(entry.name), path: full, format: .Gguf, managed })
             }
+        } else if entry.kind is .File && ends_with_tzf(entry.name) {
+            if validate_tzf_header(full) {
+                out.push(ModelEntry { name: strip_tzf_ext(entry.name), path: full, format: .TinyAsr, managed })
+            }
         }
     }
 }
@@ -147,6 +177,8 @@ priv fn scan_models_dir(dir: str, managed: bool, ct2_prefix: str, mut out: Vec<M
 pub fn list_models(models_dir: str, asr_root: str) -> Vec<ModelEntry> needs { std.sys.Fs, NativeC } {
     let out: Vec<ModelEntry> = []
     scan_models_dir(models_dir, true, "", mut out)
+    let tinyasr_dir = std.path.join(models_dir, "tinyasr-ku")
+    scan_models_dir(tinyasr_dir, false, "", mut out)
     if !asr_root.is_empty() && asr_root != models_dir {
         scan_models_dir(asr_root, false, "ct2-ckb", mut out)
         let gguf_dir = std.path.join(asr_root, "gguf")
@@ -167,6 +199,20 @@ pub fn import_model(src_path: str, models_dir: str) -> ModelEntry needs { std.sy
         fail ModelError.Invalid { detail: "Could not create models folder: ${models_dir}" }
     } }
     if st.kind is .File {
+        if ends_with_tzf(clean_src) {
+            if !validate_tzf_header(clean_src) {
+                fail ModelError.Invalid { detail: "Invalid TinyASR file (expected TZF1-TZF9 .tzf file)." }
+            }
+            let name = leaf_name(clean_src)
+            let dest = std.path.join(models_dir, name)
+            let data = std.sys.Fs.read(clean_src) catch { std.sys.IoError { .. } => {
+                fail ModelError.Invalid { detail: "Could not read TinyASR file: ${clean_src}" }
+            } }
+            std.sys.Fs.write(dest, data) catch { std.sys.IoError { .. } => {
+                fail ModelError.Invalid { detail: "Could not copy TinyASR file into ${dest}" }
+            } }
+            return ModelEntry { name: strip_tzf_ext(name), path: dest, format: .TinyAsr, managed: true }
+        }
         if !validate_gguf_header(clean_src) {
             fail ModelError.Invalid { detail: "Invalid GGUF file (expected transcribe.cpp GGUF v2/v3 with .gguf extension)." }
         }
@@ -242,6 +288,8 @@ pub fn load_active_model_path(data_dir: str) -> Option<str> needs { std.sys.Fs, 
     if trimmed.is_empty() { return .None }
     if ends_with_gguf(trimmed) {
         if validate_gguf_header(trimmed) { .Some(trimmed) } else { .None }
+    } else if ends_with_tzf(trimmed) {
+        if validate_tzf_header(trimmed) { .Some(trimmed) } else { .None }
     } else if inspect_checkpoint(trimmed, leaf_name(trimmed)).is_some() {
         .Some(trimmed)
     } else {
@@ -331,16 +379,27 @@ test "validates GGUF header, imports models, lists CT2 and GGUF, and guards dele
         std.sys.write_text(bad_gguf, "NOTG000000000000")?
         assert !validate_gguf_header(bad_gguf)
 
+        let good_tzf = std.path.join(root, "ku.tzf")
+        std.sys.write_text(good_tzf, "TZF7\x00\x00\x00\x00")?
+        assert validate_tzf_header(good_tzf)
+
+        let bad_tzf = std.path.join(root, "bad.tzf")
+        std.sys.write_text(bad_tzf, "NOTF\x00\x00\x00\x00")?
+        assert !validate_tzf_header(bad_tzf)
+
         let imported = import_model(good_gguf, models_dir) catch { _ => { assert false; return } }
         assert imported.format is .Gguf && imported.managed
 
+        let imported_tzf = import_model(good_tzf, models_dir) catch { _ => { assert false; return } }
+        assert imported_tzf.format is .TinyAsr && imported_tzf.managed
+
         let entries = list_models(models_dir, asr_root)
-        assert entries.len() == 2
+        assert entries.len() == 3
 
         save_active_model_path(root, imported.path)
         assert load_active_model_path(root) is .Some(saved) && saved == imported.path
 
         delete_managed_model(imported.path, models_dir, "") catch { _ => { assert false; return } }
-        assert list_models(models_dir, asr_root).len() == 1
+        assert list_models(models_dir, asr_root).len() == 2
     }
 }
