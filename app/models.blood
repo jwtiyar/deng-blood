@@ -1,10 +1,11 @@
-/// Discovery, validation, import, and deletion for CTranslate2 and transcribe.cpp GGUF models.
+/// Discovery, validation, import, and deletion for CTranslate2, GGUF, and TinyASR (.tzf) models.
 namespace deng_blood
 
 @derive(Copy, Eq)
 pub enum ModelFormat {
     Ct2
     Gguf
+    TinyAsr
 }
 
 pub struct Checkpoint {
@@ -23,6 +24,103 @@ pub struct ModelEntry {
 pub enum ModelError {
     NotFound { detail: str }
     Invalid { detail: str }
+}
+
+pub struct ModelPreset {
+    pub id: str
+    pub name: str
+    pub format_tag: str
+    pub size_label: str
+    pub description: str
+    pub filename: str
+    pub url: str
+}
+
+pub fn model_catalog() -> Vec<ModelPreset> {
+    let out: Vec<ModelPreset> = []
+    out.push(ModelPreset {
+        id: "ct2-ckb"
+        name: "Whisper Small CKB"
+        format_tag: "CT2"
+        size_label: "~215 MB"
+        description: "Best for accuracy on long recordings & meetings; slower on CPU."
+        filename: ""
+        url: "https://github.com/jwtiyar/deng/releases/download/model-v3/deng-model-ct2-ckb.zip"
+    })
+    out.push(ModelPreset {
+        id: "ku"
+        name: "TinyASR ku (Telegram)"
+        format_tag: "TINYASR"
+        size_label: "~37 MB"
+        description: "Fastest (~33x realtime). Best on long Sorani speech and rare words; can drop short greetings."
+        filename: "ku.tzf"
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/ku.tzf.gz"
+    })
+    out.push(ModelPreset {
+        id: "ckb-short"
+        name: "TinyASR ckb-short (Fine-tuned)"
+        format_tag: "TINYASR"
+        size_label: "~37 MB"
+        description: "Fastest (~33x realtime). Best for short phrases & greetings; minor drift on rare words."
+        filename: "ckb-short.tzf"
+        url: "https://github.com/jwtiyar/deng/releases/download/models-tinyasr-v1/ckb-short.tzf.gz"
+    })
+    out.push(ModelPreset {
+        id: "ku-blend-0.85"
+        name: "TinyASR ku-blend-0.85 (Soup)"
+        format_tag: "TINYASR"
+        size_label: "~37 MB"
+        description: "Fastest (~33x realtime). Best all-rounder — keeps short-phrase fixes and improves medium/long sentences."
+        filename: "ku-blend-0.85.tzf"
+        url: "https://github.com/jwtiyar/deng/releases/download/models-tinyasr-v1/ku-blend-0.85.tzf.gz"
+    })
+    move out
+}
+
+pub fn find_preset_index(id: str) -> Option<u64> {
+    let catalog = model_catalog()
+    for i in 0..catalog.len() {
+        if catalog[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn preset_matches_entry(preset: ModelPreset, entry: ModelEntry) -> bool {
+    if preset.format_tag == "CT2" {
+        return (entry.format is .Ct2) && entry.name.starts_with(preset.id)
+    }
+    if !(entry.format is .TinyAsr) { return false }
+    entry.name == preset.id || leaf_name(entry.path) == preset.filename
+}
+
+pub fn preset_in_list(preset: ModelPreset, entries: Vec<ModelEntry>) -> bool {
+    for i in 0..entries.len() {
+        if preset_matches_entry(preset, entries[i]) { return true }
+    }
+    false
+}
+
+pub fn describe_model_entry(entry: ModelEntry) -> str {
+    for preset in model_catalog() {
+        if preset_matches_entry(preset, entry) { return preset.description.clone() }
+    }
+    ""
+}
+
+pub fn preset_installed(preset: ModelPreset, models_dir: str, asr_root: str) -> bool needs { std.sys.Fs } {
+    if preset.format_tag == "CT2" {
+        let direct = std.path.join(models_dir, preset.id)
+        if inspect_checkpoint(direct, preset.id) is .Some(_) { return true }
+        if !asr_root.is_empty() {
+            let probe = try find_latest_checkpoint(asr_root)
+            return probe is .Ok(_)
+        }
+        return false
+    }
+    let tinyasr_dir = std.path.join(models_dir, "tinyasr-ku")
+    let dest = std.path.join(tinyasr_dir, preset.filename)
+    let st = std.sys.Fs.stat(dest) catch { std.sys.IoError { .. } => { return false } }
+    st.kind is .File
 }
 
 priv fn check_regular_file(path: str) -> Option<i64> needs { std.sys.Fs } {
@@ -52,6 +150,25 @@ priv fn strip_gguf_ext(name: str) -> str {
 
 priv fn ends_with_gguf(path: str) -> bool {
     path.ends_with(".gguf") || path.ends_with(".GGUF")
+}
+
+priv fn strip_tzf_ext(name: str) -> str {
+    if name.ends_with(".tzf") && name.len() > 4 {
+        name[0..name.len() - 4].clone()
+    } else if name.ends_with(".TZF") && name.len() > 4 {
+        name[0..name.len() - 4].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn ends_with_tzf(path: str) -> bool {
+    path.ends_with(".tzf") || path.ends_with(".TZF")
+}
+
+pub fn validate_tzf_header(path: str) -> bool needs { NativeC } {
+    if !ends_with_tzf(path) { return false }
+    validate_tzf_header_fast(path)
 }
 
 priv fn read_u32_le(b: [u8], off: u64) -> u32 {
@@ -117,6 +234,12 @@ pub fn resolve_checkpoint(explicit: Option<str>, asr_root: str) -> Checkpoint ne
                 }
                 fail ModelError.Invalid { detail: "Invalid GGUF model (expected transcribe.cpp GGUF v2/v3): ${p}" }
             }
+            if ends_with_tzf(p) {
+                if validate_tzf_header(p) {
+                    return Checkpoint { path: p.clone(), name: strip_tzf_ext(leaf_name(p)), modified_ns: 0 }
+                }
+                fail ModelError.Invalid { detail: "Invalid TinyASR model (expected TZF1-TZF9 .tzf file): ${p}" }
+            }
             let leaf = leaf_name(p)
             match inspect_checkpoint(p, leaf) {
                 .Some(ckpt) => move ckpt
@@ -140,6 +263,10 @@ priv fn scan_models_dir(dir: str, managed: bool, ct2_prefix: str, mut out: Vec<M
             if validate_gguf_header(full) {
                 out.push(ModelEntry { name: strip_gguf_ext(entry.name), path: full, format: .Gguf, managed })
             }
+        } else if entry.kind is .File && ends_with_tzf(entry.name) {
+            if validate_tzf_header(full) {
+                out.push(ModelEntry { name: strip_tzf_ext(entry.name), path: full, format: .TinyAsr, managed })
+            }
         }
     }
 }
@@ -147,6 +274,8 @@ priv fn scan_models_dir(dir: str, managed: bool, ct2_prefix: str, mut out: Vec<M
 pub fn list_models(models_dir: str, asr_root: str) -> Vec<ModelEntry> needs { std.sys.Fs, NativeC } {
     let out: Vec<ModelEntry> = []
     scan_models_dir(models_dir, true, "", mut out)
+    let tinyasr_dir = std.path.join(models_dir, "tinyasr-ku")
+    scan_models_dir(tinyasr_dir, false, "", mut out)
     if !asr_root.is_empty() && asr_root != models_dir {
         scan_models_dir(asr_root, false, "ct2-ckb", mut out)
         let gguf_dir = std.path.join(asr_root, "gguf")
@@ -167,6 +296,20 @@ pub fn import_model(src_path: str, models_dir: str) -> ModelEntry needs { std.sy
         fail ModelError.Invalid { detail: "Could not create models folder: ${models_dir}" }
     } }
     if st.kind is .File {
+        if ends_with_tzf(clean_src) {
+            if !validate_tzf_header(clean_src) {
+                fail ModelError.Invalid { detail: "Invalid TinyASR file (expected TZF1-TZF9 .tzf file)." }
+            }
+            let name = leaf_name(clean_src)
+            let dest = std.path.join(models_dir, name)
+            let data = std.sys.Fs.read(clean_src) catch { std.sys.IoError { .. } => {
+                fail ModelError.Invalid { detail: "Could not read TinyASR file: ${clean_src}" }
+            } }
+            std.sys.Fs.write(dest, data) catch { std.sys.IoError { .. } => {
+                fail ModelError.Invalid { detail: "Could not copy TinyASR file into ${dest}" }
+            } }
+            return ModelEntry { name: strip_tzf_ext(name), path: dest, format: .TinyAsr, managed: true }
+        }
         if !validate_gguf_header(clean_src) {
             fail ModelError.Invalid { detail: "Invalid GGUF file (expected transcribe.cpp GGUF v2/v3 with .gguf extension)." }
         }
@@ -242,6 +385,8 @@ pub fn load_active_model_path(data_dir: str) -> Option<str> needs { std.sys.Fs, 
     if trimmed.is_empty() { return .None }
     if ends_with_gguf(trimmed) {
         if validate_gguf_header(trimmed) { .Some(trimmed) } else { .None }
+    } else if ends_with_tzf(trimmed) {
+        if validate_tzf_header(trimmed) { .Some(trimmed) } else { .None }
     } else if inspect_checkpoint(trimmed, leaf_name(trimmed)).is_some() {
         .Some(trimmed)
     } else {
@@ -310,6 +455,67 @@ test "ignores symlinked checkpoint directory" {
     }
 }
 
+test "model catalog exposes four presets and matches installed entries" {
+    let catalog = model_catalog()
+    assert catalog.len() == 4u64
+    assert catalog[0].id == "ct2-ckb" && catalog[0].format_tag == "CT2" && catalog[0].filename.is_empty()
+    assert catalog[1].id == "ku" && catalog[1].format_tag == "TINYASR" && catalog[1].filename == "ku.tzf"
+    assert catalog[2].id == "ckb-short" && catalog[2].filename == "ckb-short.tzf"
+    assert catalog[3].id == "ku-blend-0.85" && catalog[3].filename == "ku-blend-0.85.tzf"
+    for i in 0..catalog.len() {
+        assert !catalog[i].description.is_empty()
+        assert catalog[i].url.starts_with("https://")
+        assert !catalog[i].size_label.is_empty()
+    }
+
+    assert find_preset_index("ku-blend-0.85") is .Some(3u64)
+    assert find_preset_index("nope") is .None
+
+    let ku_entry = ModelEntry { name: "ku", path: "/data/models/tinyasr-ku/ku.tzf", format: .TinyAsr, managed: false }
+    let ct2_entry = ModelEntry { name: "ct2-ckb-v3", path: "/data/models/ct2-ckb-v3", format: .Ct2, managed: false }
+    let gguf_entry = ModelEntry { name: "whisper", path: "/data/models/whisper.gguf", format: .Gguf, managed: false }
+
+    let presets = model_catalog()
+    assert preset_matches_entry(presets[1], ku_entry)
+    assert preset_matches_entry(presets[0], ct2_entry)
+    assert !preset_matches_entry(presets[0], gguf_entry)
+    assert !preset_matches_entry(presets[1], gguf_entry)
+
+    let listed: Vec<ModelEntry> = []
+    listed.push(ku_entry)
+    assert preset_in_list(presets[1], listed)
+    assert !preset_in_list(presets[2], listed)
+
+    let desc = describe_model_entry(ModelEntry { name: "ku", path: "/data/models/tinyasr-ku/ku.tzf", format: .TinyAsr, managed: false })
+    assert desc.starts_with("Fastest (~33x realtime)")
+    assert describe_model_entry(gguf_entry).is_empty()
+}
+
+test "preset_installed checks ct2 and tinyasr targets on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, NativeC } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-preset-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let models_dir = std.path.join(root, "models")
+
+        let ct2_dir = std.path.join(models_dir, "ct2-ckb")
+        std.sys.Fs.make_dir_all(ct2_dir)?
+        std.sys.write_text(std.path.join(ct2_dir, "config.json"), "{}")?
+        std.sys.write_text(std.path.join(ct2_dir, "vocabulary.json"), "[]")?
+        std.sys.write_text(std.path.join(ct2_dir, "model.bin"), "x")?
+
+        let tinyasr_dir = std.path.join(models_dir, "tinyasr-ku")
+        std.sys.Fs.make_dir_all(tinyasr_dir)?
+        std.sys.write_text(std.path.join(tinyasr_dir, "ku.tzf"), "TZF7\x00\x00\x00\x00")?
+
+        let catalog = model_catalog()
+        assert preset_installed(catalog[0], models_dir, "")
+        assert preset_installed(catalog[1], models_dir, "")
+        assert !preset_installed(catalog[2], models_dir, "")
+        assert !preset_installed(catalog[3], models_dir, "")
+    }
+}
+
 test "validates GGUF header, imports models, lists CT2 and GGUF, and guards delete" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, NativeC } {
         let tmp = std.r#test.TempDir.with_prefix("deng-gguf-")?
@@ -331,16 +537,27 @@ test "validates GGUF header, imports models, lists CT2 and GGUF, and guards dele
         std.sys.write_text(bad_gguf, "NOTG000000000000")?
         assert !validate_gguf_header(bad_gguf)
 
+        let good_tzf = std.path.join(root, "ku.tzf")
+        std.sys.write_text(good_tzf, "TZF7\x00\x00\x00\x00")?
+        assert validate_tzf_header(good_tzf)
+
+        let bad_tzf = std.path.join(root, "bad.tzf")
+        std.sys.write_text(bad_tzf, "NOTF\x00\x00\x00\x00")?
+        assert !validate_tzf_header(bad_tzf)
+
         let imported = import_model(good_gguf, models_dir) catch { _ => { assert false; return } }
         assert imported.format is .Gguf && imported.managed
 
+        let imported_tzf = import_model(good_tzf, models_dir) catch { _ => { assert false; return } }
+        assert imported_tzf.format is .TinyAsr && imported_tzf.managed
+
         let entries = list_models(models_dir, asr_root)
-        assert entries.len() == 2
+        assert entries.len() == 3
 
         save_active_model_path(root, imported.path)
         assert load_active_model_path(root) is .Some(saved) && saved == imported.path
 
         delete_managed_model(imported.path, models_dir, "") catch { _ => { assert false; return } }
-        assert list_models(models_dir, asr_root).len() == 1
+        assert list_models(models_dir, asr_root).len() == 2
     }
 }
