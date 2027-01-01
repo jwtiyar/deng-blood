@@ -41,6 +41,8 @@ extern service NativeC {
     fn deng_download_start(url: [u8], dest: [u8], kind: i32) -> i32 = "deng_download_start"
     fn deng_download_status() -> i32 = "deng_download_status"
     fn deng_download_take(mut out: [u8]) -> i64 = "deng_download_take"
+    fn deng_download_cancel() -> i32 = "deng_download_cancel"
+    fn deng_download_progress() -> i32 = "deng_download_progress"
 }
 
 pub enum BridgeError {
@@ -114,7 +116,8 @@ pub fn validate_tzf_header_fast(path: str) -> bool needs { NativeC } {
 }
 
 // Background model download: kind 0 = TinyASR .tzf(.gz) file, kind 1 = CT2 .zip archive.
-// Status: 0 idle, 1 running, 2 done (take() returns final path), 3 error (take() returns message).
+// Status: 0 idle, 1 running, 2 done (take() returns final path), 3 error (take() returns message),
+// 4 cancelled (take() resets). progress() returns 0..100 percent while running, else -1.
 pub fn download_start(url: str, dest: str, kind: i32) -> i32 needs { NativeC } {
     NativeC.deng_download_start(
         std.bytes.of_str(url).view_of(),
@@ -202,4 +205,12 @@ pub layer LiveAsr: Asr needs { NativeC } {
         bytes_to_str_lossy(view_bytes, got)
     }
     fn close() { NativeC.deng_asr_close() }
+}
+
+pub fn download_cancel() -> i32 needs { NativeC } {
+    NativeC.deng_download_cancel()
+}
+
+pub fn download_progress() -> i32 needs { NativeC } {
+    NativeC.deng_download_progress()
 }

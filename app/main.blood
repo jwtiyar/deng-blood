@@ -543,10 +543,19 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
                                         host.app.models_status = "Could not start the download."
                                     } else {
                                         host.app.models_downloading = true
+                                        host.app.models_dl_name = preset.name.clone()
+                                        host.app.models_dl_percent = -1
                                         host.app.models_status = "Downloading ${preset.name}…"
                                     }
                                 }
                             }
+                        }
+                    }
+                    .ModelsDownloadCancel => {
+                        if download_status() == 1 {
+                            host.app.models_status = "Cancelling…"
+                            let _ = download_cancel()
+                            needs_redraw = true
                         }
                     }
                     .ModelsDelete { path } => {
@@ -630,20 +639,40 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
             }
         }
         let dl_st = download_status()
-        if dl_st == 2 || dl_st == 3 {
+        if dl_st == 1 {
+            let pct = download_progress()
+            if pct >= 0 {
+                host.app.models_dl_percent = pct
+                let name = host.app.models_dl_name.clone()
+                if !name.is_empty() {
+                    host.app.models_status = "Downloading ${name}… ${pct}%"
+                }
+            } else {
+                host.app.models_dl_percent = -1
+            }
+            needs_redraw = true
+        }
+        if dl_st == 2 || dl_st == 3 || dl_st == 4 {
             let taken = download_take()
             host.app.models_downloading = false
+            host.app.models_dl_percent = -1
             match taken {
                 .Some(detail) => {
                     if dl_st == 2 {
                         host.app.models_status = "Downloaded: ${detail}"
                         host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
+                    } else if dl_st == 4 {
+                        host.app.models_status = "Download cancelled."
                     } else {
                         host.app.models_status = "Download failed: ${detail}"
                     }
                 }
                 .None => {
-                    host.app.models_status = "Download finished."
+                    if dl_st == 4 {
+                        host.app.models_status = "Download cancelled."
+                    } else {
+                        host.app.models_status = "Download finished."
+                    }
                 }
             }
             needs_redraw = true

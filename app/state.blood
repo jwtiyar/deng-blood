@@ -35,6 +35,7 @@ pub enum Msg {
     ModelsBrowseCt2
     ModelsImport
     ModelsDownload { id: str }
+    ModelsDownloadCancel {}
     ModelsUse { path: str }
     ModelsDelete { path: str }
     OpenSettings
@@ -76,6 +77,8 @@ pub struct DengState {
     pub models_path_input: str = ""
     pub models_status: str = ""
     pub models_downloading: bool = false
+    pub models_dl_name: str = ""
+    pub models_dl_percent: i32 = -1
     pub models_dir: str = ""
     pub asr_root: str = ""
     pub active_model_path: str = ""
@@ -320,6 +323,7 @@ pub fn apply_action(
         .ModelsBrowseCt2 => {}
         .ModelsImport => {}
         .ModelsDownload { .. } => {}
+        .ModelsDownloadCancel => {}
         .ModelsUse { .. } => {}
         .ModelsDelete { .. } => {}
         .EditText { text } => {
