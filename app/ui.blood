@@ -940,7 +940,9 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
                                 v.row("mod_acts_${i}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: ui.Align.Center }) { mut v =>
                                     if !is_active {
                                         v.button_box("mod_use_${i}", "Use", .Hug, .Fixed { pt: 28.0 }, use_st, .ModelsUse { path: entry.path.clone() })
-                                        if entry.managed {
+                                        // Anything inside Deng's models folder is deletable:
+                                        // imported models and downloaded presets alike.
+                                        if can_delete_model(entry.path, s.models_dir) {
                                             v.button_box("mod_del_${i}", "Delete", .Hug, .Fixed { pt: 28.0 }, del_st, .ModelsDelete { path: entry.path.clone() })
                                         }
                                     }
@@ -1290,6 +1292,40 @@ test "models overlay fits a tiny 600x400 window without clipping" {
         return
     }
     assert irect.y + irect.h <= 400.0
+}
+
+test "models overlay offers Delete for downloaded presets, not workspace models" {
+    let s = DengState { phase: .Idle, model_name: "ku", notice: "Ready" }
+    s.models_dir = "/data/models"
+    s.models_list.push(ModelEntry {
+        name: "ku"
+        path: "/data/models/tinyasr-ku/ku.tzf"
+        format: ModelFormat.TinyAsr
+        managed: false
+    })
+    s.models_list.push(ModelEntry {
+        name: "ct2-ckb"
+        path: "/workspace/kurdish-asr/ct2-ckb"
+        format: ModelFormat.Ct2
+        managed: false
+    })
+    s.models_open = true
+    let w = ui.Scene.open<Msg>(128u64, 640.0, 520.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
+    let card = ui.key("root_stack").child("models_overlay").child("models_card")
+    let list = card.child("mod_scroll").child("mod_list")
+    let preset_row = list.child("mod_row_0").child("mod_main_0").child("mod_acts_0")
+    let ws_row = list.child("mod_row_1").child("mod_main_1").child("mod_acts_1")
+    // Downloaded preset inside the models folder: Use and Delete both render.
+    let .Some(use_r) = w.rect_of(preset_row.child("mod_use_0")) else { assert false; return }
+    assert use_r.w > 0.0
+    let .Some(del_r) = w.rect_of(preset_row.child("mod_del_0")) else { assert false; return }
+    assert del_r.w > 0.0
+    // Workspace model outside the models folder: Use only, never Delete.
+    let .Some(ws_use_r) = w.rect_of(ws_row.child("mod_use_1")) else { assert false; return }
+    assert ws_use_r.w > 0.0
+    assert w.rect_of(ws_row.child("mod_del_1")) is .None
 }
 
 test "draws review Take Sheet with Sorani Kurdish text and diff" {

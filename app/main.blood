@@ -182,6 +182,7 @@ priv fn make_demo_state(kind: str) -> DengState {
         }
         s.models_open = true
         s.active_model_path = list[6].path.clone()
+        s.models_dir = "/demo/models"
         s.models_list = list
         s
     } else {

@@ -351,13 +351,21 @@ pub fn import_model(src_path: str, models_dir: str) -> ModelEntry needs { std.sy
     fail ModelError.Invalid { detail: "Select a regular .gguf file or CTranslate2 directory." }
 }
 
+pub fn can_delete_model(path: str, models_dir: str) -> bool {
+    // True when a model entry lives inside Deng's models folder (imported or downloaded).
+    if models_dir.is_empty() {
+        return false
+    }
+    let prefix = if models_dir.ends_with("/") { models_dir.clone() } else { "${models_dir}/" }
+    path.starts_with(prefix)
+}
+
 pub fn delete_managed_model(path: str, models_dir: str, active_path: str) needs { std.sys.Fs } fails { ModelError } {
     if !active_path.is_empty() && path == active_path {
         fail ModelError.Invalid { detail: "Switch to another model before deleting the active model." }
     }
-    let prefix = if models_dir.ends_with("/") { models_dir.clone() } else { "${models_dir}/" }
-    if !path.starts_with(prefix) {
-        fail ModelError.Invalid { detail: "Only imported models in Deng's models folder can be deleted." }
+    if !can_delete_model(path, models_dir) {
+        fail ModelError.Invalid { detail: "Only models in Deng's models folder can be deleted." }
     }
     let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => {
         fail ModelError.NotFound { detail: "Model not found: ${path}" }
@@ -559,5 +567,17 @@ test "validates GGUF header, imports models, lists CT2 and GGUF, and guards dele
 
         delete_managed_model(imported.path, models_dir, "") catch { _ => { assert false; return } }
         assert list_models(models_dir, asr_root).len() == 2
+
+        // Downloaded presets land in a subfolder and are listed as unmanaged,
+        // but they live inside Deng's models folder and must be deletable.
+        let tinyasr_dir = std.path.join(models_dir, "tinyasr-ku")
+        std.sys.Fs.make_dir_all(tinyasr_dir)?
+        let preset_tzf = std.path.join(tinyasr_dir, "ku.tzf")
+        std.sys.write_text(preset_tzf, "TZF7\x00\x00\x00\x00")?
+        assert list_models(models_dir, asr_root).len() == 3
+        assert can_delete_model(preset_tzf, models_dir)
+        delete_managed_model(preset_tzf, models_dir, "") catch { _ => { assert false; return } }
+        assert list_models(models_dir, asr_root).len() == 2
+        assert !can_delete_model(std.path.join(asr_root, "ct2-ckb"), models_dir)
     }
 }
