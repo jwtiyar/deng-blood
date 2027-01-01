@@ -361,8 +361,14 @@ pub fn can_delete_model(path: str, models_dir: str) -> bool {
 }
 
 pub fn delete_managed_model(path: str, models_dir: str, active_path: str) needs { std.sys.Fs } fails { ModelError } {
-    if !active_path.is_empty() && (path == active_path || active_path.starts_with("${path}/")) {
-        fail ModelError.Invalid { detail: "Switch to another model before deleting the active model." }
+    if !active_path.is_empty() {
+        let prefix = if path.ends_with("/") { path.clone() } else { "${path}/" }
+        // Refuse both directions: a folder that contains the active model,
+        // and something inside the active model's directory.
+        let active_prefix = if active_path.ends_with("/") { active_path.clone() } else { "${active_path}/" }
+        if path == active_path || active_path.starts_with(prefix) || path.starts_with(active_prefix) {
+            fail ModelError.Invalid { detail: "Switch to another model before deleting the active model." }
+        }
     }
     if !can_delete_model(path, models_dir) {
         fail ModelError.Invalid { detail: "Only models in Deng's models folder can be deleted." }
@@ -587,5 +593,9 @@ test "validates GGUF header, imports models, lists CT2 and GGUF, and guards dele
         let active_inside = std.path.join(bundle_dir, "model.bin")
         let refused = try delete_managed_model(bundle_dir, models_dir, active_inside)
         assert refused is .Err(ModelError.Invalid { .. })
+
+        // Deleting something inside the active model's directory also refuses.
+        let file_inside = try delete_managed_model(active_inside, models_dir, bundle_dir)
+        assert file_inside is .Err(ModelError.Invalid { .. })
     }
 }
