@@ -891,7 +891,7 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
     let del_st = action_btn_style(mut v, true, false, true)
 
     v.col("models_overlay", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center, style: backdrop_st }) { mut v =>
-        v.col("models_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, max_h: v.vh - 48.0, gap: 10.0, style: panel_st }) { mut v =>
+        v.col("models_card", ui.Box { w: .Fixed { pt: 620.0 }, max_w: v.vw - 48.0, h: .Hug, max_h: v.vh - 48.0, gap: 10.0, style: panel_st }) { mut v =>
             v.row("mod_head", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                 v.text("mod_title", "MODELS (CT2 / GGUF / TINYASR)", lbl_st)
                 v.button_box("mod_close", "Esc", .Hug, .Hug, close_st, .CloseModels)
@@ -1037,7 +1037,7 @@ priv fn draw_settings_overlay(s: DengState, mut v: ui.View<Msg>) {
     let pri_st = action_btn_style(mut v, true, true, false)
 
     v.col("settings_overlay", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center, style: backdrop_st }) { mut v =>
-        v.col("settings_card", ui.Box { w: .Fixed { pt: 560.0 }, h: .Hug, max_h: v.vh - 48.0, gap: 10.0, style: panel_st }) { mut v =>
+        v.col("settings_card", ui.Box { w: .Fixed { pt: 560.0 }, max_w: v.vw - 48.0, h: .Hug, max_h: v.vh - 48.0, gap: 10.0, style: panel_st }) { mut v =>
             v.row("set_head", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                 v.text("set_title", "SETTINGS", lbl_st)
                 v.button_box("set_close", "Esc", .Hug, .Hug, close_st, .CloseSettings)
@@ -1199,6 +1199,38 @@ test "draws idle Take Sheet and opens command palette headlessly" {
     s.settings_path_input = "/tmp/deng/my_data"
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
     assert s.settings_open
+}
+
+test "models overlay clamps card to viewport and keeps import row reachable" {
+    let s = DengState { phase: .Idle, model_name: "ct2-ckb", notice: "Ready" }
+    for i in 0..20u64 {
+        s.models_list.push(ModelEntry {
+            name: "tinyasr-${i}"
+            path: "/demo/models/tinyasr-${i}"
+            format: ModelFormat.TinyAsr
+            managed: i % 2u64 == 0u64
+        })
+    }
+    s.active_model_path = "/demo/models/tinyasr-6"
+    s.models_open = true
+    let w = ui.Scene.open<Msg>(128u64, 640.0, 520.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
+    let card = ui.key("root_stack").child("models_overlay").child("models_card")
+    let .Some(crect) = w.rect_of(card) else {
+        assert false
+        return
+    }
+    assert crect.w <= 592.0
+    assert crect.h <= 472.0
+    assert crect.y >= 0.0
+    assert crect.y + crect.h <= 520.0
+    let import_btn = card.child("mod_import_row").child("mod_import_btn")
+    let .Some(irect) = w.rect_of(import_btn) else {
+        assert false
+        return
+    }
+    assert irect.y + irect.h <= 520.0
 }
 
 test "draws review Take Sheet with Sorani Kurdish text and diff" {
