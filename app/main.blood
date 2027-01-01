@@ -398,7 +398,7 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
             let _ = sh.clipboard_write(host.app.pending_copy)
             last_copy_seq = host.app.copy_seq
         }
-        let wait_ms: u64 = if pick_model_status() == 1 {
+        let wait_ms: u64 = if pick_model_status() == 1 || download_status() == 1 {
             16u64
         } else {
             match host.app.phase {
@@ -492,6 +492,42 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
                             host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
                         }
                     }
+                    .ModelsDownload { id } => {
+                        let catalog = model_catalog()
+                        match find_preset_index(id) {
+                            .None => {
+                                host.app.models_status = "Unknown model: ${id}"
+                            }
+                            .Some(idx) => {
+                                let preset = catalog[idx]
+                                if preset_installed(preset, host.app.models_dir, host.app.asr_root) {
+                                    host.app.models_status = "${preset.name} is already installed."
+                                } else if download_status() == 1 {
+                                    host.app.models_status = "Another download is already running."
+                                } else {
+                                    let kind = if preset.format_tag == "CT2" { 1 } else { 0 }
+                                    let parent = if preset.format_tag == "CT2" {
+                                        host.app.models_dir.clone()
+                                    } else {
+                                        std.path.join(host.app.models_dir, "tinyasr-ku")
+                                    }
+                                    let mk = try std.sys.Fs.make_dir_all(parent)
+                                    let dest = if preset.format_tag == "CT2" {
+                                        std.path.join(parent, preset.id)
+                                    } else {
+                                        std.path.join(parent, preset.filename)
+                                    }
+                                    let rc = download_start(preset.url, dest, kind)
+                                    if rc < 0 {
+                                        host.app.models_status = "Could not start the download."
+                                    } else {
+                                        host.app.models_downloading = true
+                                        host.app.models_status = "Downloading ${preset.name}…"
+                                    }
+                                }
+                            }
+                        }
+                    }
                     .ModelsDelete { path } => {
                         let ok = try delete_managed_model(path, host.app.models_dir, host.app.active_model_path)
                         match ok {
@@ -571,6 +607,25 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
                 }
                 .None => {}
             }
+        }
+        let dl_st = download_status()
+        if dl_st == 2 || dl_st == 3 {
+            let taken = download_take()
+            host.app.models_downloading = false
+            match taken {
+                .Some(detail) => {
+                    if dl_st == 2 {
+                        host.app.models_status = "Downloaded: ${detail}"
+                        host.app.models_list = list_models(host.app.models_dir, host.app.asr_root)
+                    } else {
+                        host.app.models_status = "Download failed: ${detail}"
+                    }
+                }
+                .None => {
+                    host.app.models_status = "Download finished."
+                }
+            }
+            needs_redraw = true
         }
         let prev_phase = host.app.phase
         let prev_notice = host.app.notice.clone()

@@ -2,6 +2,7 @@
 // and a persistent local stdio pipe to worker/asr_worker.py (zero HTTP).
 #define _POSIX_C_SOURCE 200809L
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -798,17 +799,11 @@ uint64_t deng_asr_copy_error(uint8_t *out, size_t cap) {
 // Opens a native Linux file/folder chooser via zenity (no shell).
 // dir_mode=0 picks a .gguf file; dir_mode=1 picks a CTranslate2 directory.
 // Fast 16-byte GGUF header validator (never reads the whole model into RAM).
-int32_t deng_validate_tzf_header(const uint8_t *path_ptr, size_t path_len) {
-    char *path = dup_slice(path_ptr, path_len);
-    if (!path) return 0;
+static bool tzf_path_ok(const char *path) {
     struct stat st;
-    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
-        free(path);
-        return 0;
-    }
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
-    free(path);
-    if (fd < 0) return 0;
+    if (fd < 0) return false;
     uint8_t hdr[4];
     size_t got = 0;
     while (got < sizeof(hdr)) {
@@ -818,9 +813,17 @@ int32_t deng_validate_tzf_header(const uint8_t *path_ptr, size_t path_len) {
         else break;
     }
     close(fd);
-    if (got < 4) return 0;
-    if (hdr[0] != 'T' || hdr[1] != 'Z' || hdr[2] != 'F') return 0;
-    return (hdr[3] >= '1' && hdr[3] <= '9') ? 1 : 0;
+    if (got < 4) return false;
+    if (hdr[0] != 'T' || hdr[1] != 'Z' || hdr[2] != 'F') return false;
+    return (hdr[3] >= '1' && hdr[3] <= '9');
+}
+
+int32_t deng_validate_tzf_header(const uint8_t *path_ptr, size_t path_len) {
+    char *path = dup_slice(path_ptr, path_len);
+    if (!path) return 0;
+    bool ok = tzf_path_ok(path);
+    free(path);
+    return ok ? 1 : 0;
 }
 
 int32_t deng_validate_gguf_header(const uint8_t *path_ptr, size_t path_len) {
@@ -1019,4 +1022,296 @@ int64_t deng_pick_model_path(int32_t dir_mode, uint8_t *out, size_t cap) {
         nanosleep(&ts, NULL);
     }
     return deng_pick_model_take(out, cap);
+}
+
+// ---------------- Background model download (curl + gzip/unzip, no shell) ----------------
+// kind 0: download a TinyASR .tzf.gz (or plain .tzf), gunzip, validate, rename to dest.
+// kind 1: download a CT2 .zip, extract, locate the checkpoint dir, rename it to dest.
+
+static pthread_mutex_t g_dl_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int32_t g_dl_state = 0; // 0=idle, 1=running, 2=done, 3=error
+static char g_dl_message[4096];
+static size_t g_dl_message_len = 0;
+
+struct DlJob {
+    char url[2048];
+    char dest[3800];
+    char parent[3800];
+    int32_t kind;
+};
+
+static void dl_finish(int32_t state, const char *msg) {
+    pthread_mutex_lock(&g_dl_mu);
+    snprintf(g_dl_message, sizeof(g_dl_message), "%s", msg ? msg : "");
+    g_dl_message_len = strlen(g_dl_message);
+    atomic_store_explicit(&g_dl_state, state, memory_order_release);
+    pthread_mutex_unlock(&g_dl_mu);
+}
+
+// Fork+exec a helper with a clean argv array (never a shell). stdout_path, when
+// set, becomes the child's stdout. Returns the child's exit status, or -1.
+static int run_child(char *const argv[], const char *stdout_path) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (stdout_path) {
+            int fd = open(stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd < 0) _exit(127);
+            dup2(fd, STDOUT_FILENO);
+            close(fd);
+        }
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+}
+
+static int remove_tree_c(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return -1;
+    if (!S_ISDIR(st.st_mode)) return unlink(path);
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    struct dirent *ent;
+    int rc = 0;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char child[4096];
+        if (snprintf(child, sizeof(child), "%s/%s", path, ent->d_name) >= (int)sizeof(child)) {
+            rc = -1;
+            continue;
+        }
+        rc |= remove_tree_c(child);
+    }
+    closedir(d);
+    rc |= rmdir(path);
+    return rc;
+}
+
+static bool dir_has_file(const char *dir, const char *name) {
+    char path[4096];
+    if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path)) return false;
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static bool is_ckpt_dir(const char *dir) {
+    return dir_has_file(dir, "config.json") && dir_has_file(dir, "model.bin") &&
+           dir_has_file(dir, "vocabulary.json");
+}
+
+// Locate the CTranslate2 checkpoint inside an extracted zip: either at the
+// archive root or as its single valid subdirectory.
+static bool locate_ckpt_dir(const char *extract_dir, char *out, size_t cap) {
+    if (is_ckpt_dir(extract_dir)) {
+        snprintf(out, cap, "%s", extract_dir);
+        return true;
+    }
+    DIR *d = opendir(extract_dir);
+    if (!d) return false;
+    struct dirent *ent;
+    char found[4096] = "";
+    int dirs_seen = 0;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char child[4096];
+        if (snprintf(child, sizeof(child), "%s/%s", extract_dir, ent->d_name) >= (int)sizeof(child)) {
+            continue;
+        }
+        struct stat st;
+        if (lstat(child, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        dirs_seen++;
+        if (is_ckpt_dir(child)) {
+            snprintf(found, sizeof(found), "%s", child);
+        }
+    }
+    closedir(d);
+    if (dirs_seen == 1 && found[0] != '\0') {
+        snprintf(out, cap, "%s", found);
+        return true;
+    }
+    return false;
+}
+
+static void *download_thread_main(void *arg) {
+    struct DlJob *job = (struct DlJob *)arg;
+    char msg[512];
+    char tmp_dl[4200];
+    char tmp_out[4200];
+    char tmp_dir[4200];
+    char candidate[4200];
+    char src_dir[4200];
+    bool have_tmp_dl = false;
+    bool have_tmp_out = false;
+    bool have_tmp_dir = false;
+
+    snprintf(tmp_dl, sizeof(tmp_dl), "%s/.deng-dl-XXXXXX", job->parent);
+    int fd = mkstemp(tmp_dl);
+    if (fd < 0) {
+        dl_finish(3, "Could not create a temp file for the download.");
+        free(job);
+        return NULL;
+    }
+    close(fd);
+    have_tmp_dl = true;
+
+    char *curl_argv[] = { "curl", "-fsSL", job->url, "-o", tmp_dl, NULL };
+    int rc = run_child(curl_argv, NULL);
+    if (rc != 0) {
+        snprintf(msg, sizeof(msg), "Download failed (curl exit %d). Check your connection.", rc);
+        dl_finish(3, msg);
+        goto cleanup;
+    }
+
+    if (job->kind == 0) {
+        // TinyASR: gunzip when the payload is gzip, validate, then rename.
+        uint8_t magic[2] = { 0, 0 };
+        size_t got = 0;
+        int tfd = open(tmp_dl, O_RDONLY);
+        if (tfd >= 0) {
+            while (got < sizeof(magic)) {
+                ssize_t r = read(tfd, magic + got, sizeof(magic) - got);
+                if (r > 0) got += (size_t)r;
+                else if (r < 0 && errno == EINTR) continue;
+                else break;
+            }
+            close(tfd);
+        }
+        if (got == 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
+            snprintf(tmp_out, sizeof(tmp_out), "%s/.deng-dl-XXXXXX", job->parent);
+            int ofd = mkstemp(tmp_out);
+            if (ofd < 0) {
+                dl_finish(3, "Could not create a temp file for unpacking.");
+                goto cleanup;
+            }
+            close(ofd);
+            have_tmp_out = true;
+            char *gzip_argv[] = { "gzip", "-dc", tmp_dl, NULL };
+            int grc = run_child(gzip_argv, tmp_out);
+            if (grc != 0) {
+                snprintf(msg, sizeof(msg), "Unpacking failed (gzip exit %d).", grc);
+                dl_finish(3, msg);
+                goto cleanup;
+            }
+            unlink(tmp_dl);
+            have_tmp_dl = false;
+            snprintf(candidate, sizeof(candidate), "%s", tmp_out);
+        } else {
+            snprintf(candidate, sizeof(candidate), "%s", tmp_dl);
+        }
+        if (!tzf_path_ok(candidate)) {
+            dl_finish(3, "Downloaded file is not a valid TinyASR model.");
+            goto cleanup;
+        }
+        if (rename(candidate, job->dest) != 0) {
+            snprintf(msg, sizeof(msg), "Could not install model: %s", strerror(errno));
+            dl_finish(3, msg);
+            goto cleanup;
+        }
+        have_tmp_out = false;
+        dl_finish(2, job->dest);
+    } else {
+        // CT2 zip: extract, locate checkpoint dir, rename it into place.
+        snprintf(tmp_dir, sizeof(tmp_dir), "%s/.deng-unzip-XXXXXX", job->parent);
+        if (!mkdtemp(tmp_dir)) {
+            dl_finish(3, "Could not create a temp folder for extraction.");
+            goto cleanup;
+        }
+        have_tmp_dir = true;
+        char *unzip_argv[] = { "unzip", "-o", tmp_dl, "-d", tmp_dir, NULL };
+        int urc = run_child(unzip_argv, "/dev/null");
+        if (urc != 0) {
+            snprintf(msg, sizeof(msg), "Extraction failed (unzip exit %d). Is unzip installed?", urc);
+            dl_finish(3, msg);
+            goto cleanup;
+        }
+        if (!locate_ckpt_dir(tmp_dir, src_dir, sizeof(src_dir))) {
+            dl_finish(3, "Model archive did not contain a CTranslate2 checkpoint.");
+            goto cleanup;
+        }
+        if (rename(src_dir, job->dest) != 0) {
+            snprintf(msg, sizeof(msg), "Could not install model: %s", strerror(errno));
+            dl_finish(3, msg);
+            goto cleanup;
+        }
+        if (strcmp(src_dir, tmp_dir) != 0) {
+            remove_tree_c(tmp_dir);
+        }
+        have_tmp_dir = false;
+        dl_finish(2, job->dest);
+    }
+
+cleanup:
+    if (have_tmp_dl) unlink(tmp_dl);
+    if (have_tmp_out) unlink(tmp_out);
+    if (have_tmp_dir) remove_tree_c(tmp_dir);
+    free(job);
+    return NULL;
+}
+
+int32_t deng_download_start(
+    const uint8_t *url_ptr, size_t url_len,
+    const uint8_t *dest_ptr, size_t dest_len,
+    int32_t kind
+) {
+    int32_t cur = atomic_load_explicit(&g_dl_state, memory_order_acquire);
+    if (cur == 1) return 1; // one download at a time
+
+    if (url_len == 0 || url_len >= 2048 || dest_len == 0 || dest_len >= 3800) {
+        return -1;
+    }
+    struct DlJob *job = (struct DlJob *)calloc(1, sizeof(struct DlJob));
+    if (!job) return -1;
+    memcpy(job->url, url_ptr, url_len);
+    memcpy(job->dest, dest_ptr, dest_len);
+    job->kind = kind;
+    snprintf(job->parent, sizeof(job->parent), "%s", job->dest);
+    char *slash = strrchr(job->parent, '/');
+    if (!slash || slash == job->parent) {
+        free(job);
+        return -1;
+    }
+    *slash = '\0';
+
+    pthread_mutex_lock(&g_dl_mu);
+    g_dl_message[0] = '\0';
+    g_dl_message_len = 0;
+    atomic_store_explicit(&g_dl_state, 1, memory_order_release);
+    pthread_mutex_unlock(&g_dl_mu);
+
+    pthread_t th;
+    if (pthread_create(&th, NULL, download_thread_main, job) != 0) {
+        free(job);
+        atomic_store_explicit(&g_dl_state, 0, memory_order_release);
+        return -1;
+    }
+    pthread_detach(th);
+    return 0;
+}
+
+int32_t deng_download_status(void) {
+    return atomic_load_explicit(&g_dl_state, memory_order_acquire);
+}
+
+int64_t deng_download_take(uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    pthread_mutex_lock(&g_dl_mu);
+    int32_t st = atomic_load_explicit(&g_dl_state, memory_order_acquire);
+    int64_t n = 0;
+    if (st == 2 || st == 3) {
+        n = (int64_t)(g_dl_message_len < cap ? g_dl_message_len : cap);
+        memcpy(out, g_dl_message, (size_t)n);
+    }
+    g_dl_message[0] = '\0';
+    g_dl_message_len = 0;
+    atomic_store_explicit(&g_dl_state, 0, memory_order_release);
+    pthread_mutex_unlock(&g_dl_mu);
+    return n;
 }

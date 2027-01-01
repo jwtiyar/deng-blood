@@ -859,6 +859,7 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
     let lbl_st = v.style(ui.Style { color: .Some(c_muted()), font: f_mono(10.5) })
     let body_st = v.style(ui.Style { color: .Some(c_muted()), font: f_sans(12.0) })
     let name_st = v.style(ui.Style { color: .Some(c_fg()), font: f_sans(12.5) })
+    let desc_st = v.style(ui.Style { color: .Some(c_dim()), font: f_sans(11.0) })
     let badge_st = v.style(ui.Style { color: .Some(c_amber()), font: f_mono(10.0) })
     let active_st = v.style(ui.Style { color: .Some(c_sage()), font: f_mono(10.0) })
     let row_st = v.style(ui.Style {
@@ -897,7 +898,7 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
             }
             v.text_box(
                 "mod_hint",
-                "Pick a .gguf file or CTranslate2 folder (config.json, model.bin, vocabulary.json), or paste a path below.",
+                "Pick a .gguf file or CTranslate2 folder (config.json, model.bin, vocabulary.json), paste a path below, or download one of the presets.",
                 .Fill,
                 .Hug,
                 body_st,
@@ -915,23 +916,50 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
                         .Ct2 => "CT2"
                     }
                     let src_tag = if entry.managed { "imported" } else { "workspace" }
-                    v.row("mod_row_${i}", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween, style: row_st }) { mut v =>
-                        v.row("mod_info_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
-                            v.text("mod_name_${i}", entry.name, name_st)
-                            v.text("mod_fmt_${i}", "[${fmt_tag} · ${src_tag}]", badge_st)
-                            if is_active {
-                                v.text("mod_act_${i}", "ACTIVE", active_st)
+                    v.col("mod_row_${i}", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: row_st }) { mut v =>
+                        v.row("mod_main_${i}", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                            v.row("mod_info_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+                                v.text("mod_name_${i}", entry.name, name_st)
+                                v.text("mod_fmt_${i}", "[${fmt_tag} · ${src_tag}]", badge_st)
+                                if is_active {
+                                    v.text("mod_act_${i}", "ACTIVE", active_st)
+                                }
                             }
-                        }
-                        v.row("mod_acts_${i}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: ui.Align.Center }) { mut v =>
-                            if !is_active {
-                                v.button_box("mod_use_${i}", "Use", .Hug, .Fixed { pt: 28.0 }, use_st, .ModelsUse { path: entry.path.clone() })
-                                if entry.managed {
-                                    v.button_box("mod_del_${i}", "Delete", .Hug, .Fixed { pt: 28.0 }, del_st, .ModelsDelete { path: entry.path.clone() })
+                            v.row("mod_acts_${i}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: ui.Align.Center }) { mut v =>
+                                if !is_active {
+                                    v.button_box("mod_use_${i}", "Use", .Hug, .Fixed { pt: 28.0 }, use_st, .ModelsUse { path: entry.path.clone() })
+                                    if entry.managed {
+                                        v.button_box("mod_del_${i}", "Delete", .Hug, .Fixed { pt: 28.0 }, del_st, .ModelsDelete { path: entry.path.clone() })
+                                    }
                                 }
                             }
                         }
+                        let desc = describe_model_entry(entry)
+                        if !desc.is_empty() {
+                            v.text_box("mod_desc_${i}", desc, .Fill, .Hug, desc_st)
+                        }
                     }
+                }
+            }
+            v.text("mod_dl_head", "AVAILABLE TO DOWNLOAD", lbl_st)
+            let catalog = model_catalog()
+            for j in 0..catalog.len() {
+                let preset = catalog[j]
+                let installed = preset_in_list(preset, s.models_list)
+                let dl_st = action_btn_style(mut v, !s.models_downloading, true, false)
+                v.col("mod_dl_row_${j}", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: row_st }) { mut v =>
+                    v.row("mod_dl_main_${j}", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                        v.row("mod_dl_info_${j}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+                            v.text("mod_dl_name_${j}", preset.name, name_st)
+                            v.text("mod_dl_fmt_${j}", "[${preset.format_tag} · ${preset.size_label}]", badge_st)
+                        }
+                        if installed {
+                            v.text("mod_dl_installed_${j}", "INSTALLED", active_st)
+                        } else {
+                            v.button_box("mod_dl_btn_${j}", "Download", .Hug, .Fixed { pt: 28.0 }, dl_st, .ModelsDownload { id: preset.id.clone() })
+                        }
+                    }
+                    v.text_box("mod_dl_desc_${j}", preset.description, .Fill, .Hug, desc_st)
                 }
             }
             v.row("mod_import_row", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
@@ -1157,6 +1185,11 @@ test "draws idle Take Sheet and opens command palette headlessly" {
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
     assert s.palette_open
     s.palette_open = false
+    s.settings_open = false
+    s.models_open = true
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
+    assert s.models_open
+    s.models_open = false
     s.settings_open = true
     s.default_data_dir = "/tmp/deng/my_data"
     s.settings_path_input = "/tmp/deng/my_data"

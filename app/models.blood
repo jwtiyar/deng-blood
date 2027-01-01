@@ -26,6 +26,103 @@ pub enum ModelError {
     Invalid { detail: str }
 }
 
+pub struct ModelPreset {
+    pub id: str
+    pub name: str
+    pub format_tag: str
+    pub size_label: str
+    pub description: str
+    pub filename: str
+    pub url: str
+}
+
+pub fn model_catalog() -> Vec<ModelPreset> {
+    let out: Vec<ModelPreset> = []
+    out.push(ModelPreset {
+        id: "ct2-ckb"
+        name: "Whisper Small CKB"
+        format_tag: "CT2"
+        size_label: "~215 MB"
+        description: "Best for accuracy on long recordings & meetings; slower on CPU."
+        filename: ""
+        url: "https://github.com/jwtiyar/deng/releases/download/model-v3/deng-model-ct2-ckb.zip"
+    })
+    out.push(ModelPreset {
+        id: "ku"
+        name: "TinyASR ku (Telegram)"
+        format_tag: "TINYASR"
+        size_label: "~37 MB"
+        description: "Fastest (~33x realtime). Best on long Sorani speech and rare words; can drop short greetings."
+        filename: "ku.tzf"
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/ku.tzf.gz"
+    })
+    out.push(ModelPreset {
+        id: "ckb-short"
+        name: "TinyASR ckb-short (Fine-tuned)"
+        format_tag: "TINYASR"
+        size_label: "~37 MB"
+        description: "Fastest (~33x realtime). Best for short phrases & greetings; minor drift on rare words."
+        filename: "ckb-short.tzf"
+        url: "https://github.com/jwtiyar/deng/releases/download/models-tinyasr-v1/ckb-short.tzf.gz"
+    })
+    out.push(ModelPreset {
+        id: "ku-blend-0.85"
+        name: "TinyASR ku-blend-0.85 (Soup)"
+        format_tag: "TINYASR"
+        size_label: "~37 MB"
+        description: "Fastest (~33x realtime). Best all-rounder — keeps short-phrase fixes and improves medium/long sentences."
+        filename: "ku-blend-0.85.tzf"
+        url: "https://github.com/jwtiyar/deng/releases/download/models-tinyasr-v1/ku-blend-0.85.tzf.gz"
+    })
+    move out
+}
+
+pub fn find_preset_index(id: str) -> Option<u64> {
+    let catalog = model_catalog()
+    for i in 0..catalog.len() {
+        if catalog[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn preset_matches_entry(preset: ModelPreset, entry: ModelEntry) -> bool {
+    if preset.format_tag == "CT2" {
+        return (entry.format is .Ct2) && entry.name.starts_with(preset.id)
+    }
+    if !(entry.format is .TinyAsr) { return false }
+    entry.name == preset.id || leaf_name(entry.path) == preset.filename
+}
+
+pub fn preset_in_list(preset: ModelPreset, entries: Vec<ModelEntry>) -> bool {
+    for i in 0..entries.len() {
+        if preset_matches_entry(preset, entries[i]) { return true }
+    }
+    false
+}
+
+pub fn describe_model_entry(entry: ModelEntry) -> str {
+    for preset in model_catalog() {
+        if preset_matches_entry(preset, entry) { return preset.description.clone() }
+    }
+    ""
+}
+
+pub fn preset_installed(preset: ModelPreset, models_dir: str, asr_root: str) -> bool needs { std.sys.Fs } {
+    if preset.format_tag == "CT2" {
+        let direct = std.path.join(models_dir, preset.id)
+        if inspect_checkpoint(direct, preset.id) is .Some(_) { return true }
+        if !asr_root.is_empty() {
+            let probe = try find_latest_checkpoint(asr_root)
+            return probe is .Ok(_)
+        }
+        return false
+    }
+    let tinyasr_dir = std.path.join(models_dir, "tinyasr-ku")
+    let dest = std.path.join(tinyasr_dir, preset.filename)
+    let st = std.sys.Fs.stat(dest) catch { std.sys.IoError { .. } => { return false } }
+    st.kind is .File
+}
+
 priv fn check_regular_file(path: str) -> Option<i64> needs { std.sys.Fs } {
     let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => { return .None } }
     if !(st.kind is .File) { return .None }
@@ -355,6 +452,67 @@ test "ignores symlinked checkpoint directory" {
 
         let chosen = find_latest_checkpoint(root) catch { _ => { assert false; return } }
         assert chosen.name == "ct2-ckb"
+    }
+}
+
+test "model catalog exposes four presets and matches installed entries" {
+    let catalog = model_catalog()
+    assert catalog.len() == 4u64
+    assert catalog[0].id == "ct2-ckb" && catalog[0].format_tag == "CT2" && catalog[0].filename.is_empty()
+    assert catalog[1].id == "ku" && catalog[1].format_tag == "TINYASR" && catalog[1].filename == "ku.tzf"
+    assert catalog[2].id == "ckb-short" && catalog[2].filename == "ckb-short.tzf"
+    assert catalog[3].id == "ku-blend-0.85" && catalog[3].filename == "ku-blend-0.85.tzf"
+    for i in 0..catalog.len() {
+        assert !catalog[i].description.is_empty()
+        assert catalog[i].url.starts_with("https://")
+        assert !catalog[i].size_label.is_empty()
+    }
+
+    assert find_preset_index("ku-blend-0.85") is .Some(3u64)
+    assert find_preset_index("nope") is .None
+
+    let ku_entry = ModelEntry { name: "ku", path: "/data/models/tinyasr-ku/ku.tzf", format: .TinyAsr, managed: false }
+    let ct2_entry = ModelEntry { name: "ct2-ckb-v3", path: "/data/models/ct2-ckb-v3", format: .Ct2, managed: false }
+    let gguf_entry = ModelEntry { name: "whisper", path: "/data/models/whisper.gguf", format: .Gguf, managed: false }
+
+    let presets = model_catalog()
+    assert preset_matches_entry(presets[1], ku_entry)
+    assert preset_matches_entry(presets[0], ct2_entry)
+    assert !preset_matches_entry(presets[0], gguf_entry)
+    assert !preset_matches_entry(presets[1], gguf_entry)
+
+    let listed: Vec<ModelEntry> = []
+    listed.push(ku_entry)
+    assert preset_in_list(presets[1], listed)
+    assert !preset_in_list(presets[2], listed)
+
+    let desc = describe_model_entry(ModelEntry { name: "ku", path: "/data/models/tinyasr-ku/ku.tzf", format: .TinyAsr, managed: false })
+    assert desc.starts_with("Fastest (~33x realtime)")
+    assert describe_model_entry(gguf_entry).is_empty()
+}
+
+test "preset_installed checks ct2 and tinyasr targets on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, NativeC } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-preset-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let models_dir = std.path.join(root, "models")
+
+        let ct2_dir = std.path.join(models_dir, "ct2-ckb")
+        std.sys.Fs.make_dir_all(ct2_dir)?
+        std.sys.write_text(std.path.join(ct2_dir, "config.json"), "{}")?
+        std.sys.write_text(std.path.join(ct2_dir, "vocabulary.json"), "[]")?
+        std.sys.write_text(std.path.join(ct2_dir, "model.bin"), "x")?
+
+        let tinyasr_dir = std.path.join(models_dir, "tinyasr-ku")
+        std.sys.Fs.make_dir_all(tinyasr_dir)?
+        std.sys.write_text(std.path.join(tinyasr_dir, "ku.tzf"), "TZF7\x00\x00\x00\x00")?
+
+        let catalog = model_catalog()
+        assert preset_installed(catalog[0], models_dir, "")
+        assert preset_installed(catalog[1], models_dir, "")
+        assert !preset_installed(catalog[2], models_dir, "")
+        assert !preset_installed(catalog[3], models_dir, "")
     }
 }
 
