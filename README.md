@@ -30,7 +30,7 @@ Rendered headlessly with `--headless-render` (see [Commands](#commands)).
 
 ## Models
 
-The **AVAILABLE TO DOWNLOAD** section of the Models overlay lists every offline model with one-click download and switching. Descriptions are backed by a held-out WER/CER evaluation (tables and methodology: [Hugging Face `jwtiyar/tinyasr-ckb`](https://huggingface.co/jwtiyar/tinyasr-ckb)).
+The **AVAILABLE TO DOWNLOAD** section of the Models overlay lists every offline model with download and switching. Descriptions are backed by a held-out WER/CER evaluation (tables and methodology: [Hugging Face `jwtiyar/tinyasr-ckb`](https://huggingface.co/jwtiyar/tinyasr-ckb)).
 
 | Model | Size | Best for |
 |---|---|---|
