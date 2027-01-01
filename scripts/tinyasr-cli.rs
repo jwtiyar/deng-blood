@@ -1,0 +1,176 @@
+//! Minimal CLI wrapper around tinyasr's live Session engine for deng and deng-blood.
+//! Usage: tinyasr-cli --model <model.tzf> [--vad <silero_vad.onnx>] [--lang ku-Sorani] [--threads 4] <audio.wav>
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn read_wav_16k_mono_f32(path: &Path) -> Result<Vec<f32>, String> {
+    let b = std::fs::read(path).map_err(|e| format!("failed to read WAV {}: {e}", path.display()))?;
+    if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
+        return Err("expected RIFF/WAVE file".to_string());
+    }
+    let mut off = 12usize;
+    let mut sr = 0u32;
+    let mut ch = 0u16;
+    let mut bits = 0u16;
+    while off + 8 <= b.len() {
+        let id = &b[off..off + 4];
+        let sz = u32::from_le_bytes([b[off + 4], b[off + 5], b[off + 6], b[off + 7]]) as usize;
+        let end = off + 8 + sz.min(b.len() - off - 8);
+        let data = &b[off + 8..end];
+        if id == b"fmt " && data.len() >= 16 {
+            ch = u16::from_le_bytes([data[2], data[3]]);
+            sr = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+            bits = u16::from_le_bytes([data[14], data[15]]);
+        } else if id == b"data" {
+            if sr != 16000 || ch != 1 || bits != 16 {
+                return Err(format!("expected 16kHz mono 16-bit PCM WAV, got sr={sr} ch={ch} bits={bits}"));
+            }
+            return Ok(data
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                .collect());
+        }
+        off += 8 + sz + (sz & 1);
+    }
+    Err("WAV missing data chunk".to_string())
+}
+
+fn find_vad_path(explicit: Option<PathBuf>, model_path: &Path) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return if p.is_file() {
+            Ok(p)
+        } else {
+            Err(format!("VAD model not found: {}", p.display()))
+        };
+    }
+    if let Some(dir) = model_path.parent() {
+        let sibling = dir.join("silero_vad.onnx");
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+        if let Some(parent) = dir.parent() {
+            let up = parent.join("silero_vad.onnx");
+            if up.is_file() {
+                return Ok(up);
+            }
+        }
+    }
+    Err("silero_vad.onnx not found next to model; pass --vad <path>".to_string())
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut model_path: Option<PathBuf> = None;
+    let mut vad_path: Option<PathBuf> = None;
+    let mut lang: Option<String> = None;
+    let mut threads: usize = 4;
+    let mut wav_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model_path = Some(PathBuf::from(args.get(i).ok_or("--model requires a path")?));
+            }
+            "--vad" => {
+                i += 1;
+                vad_path = Some(PathBuf::from(args.get(i).ok_or("--vad requires a path")?));
+            }
+            "--lang" => {
+                i += 1;
+                lang = Some(args.get(i).ok_or("--lang requires a language code")?.clone());
+            }
+            "--threads" => {
+                i += 1;
+                threads = args
+                    .get(i)
+                    .ok_or("--threads requires a number")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --threads value".to_string())?
+                    .clamp(1, 16);
+            }
+            "-h" | "--help" => {
+                println!("Usage: tinyasr-cli --model <model.tzf> [--vad <silero_vad.onnx>] [--lang <code>] [--threads N] <audio.wav>");
+                return Ok(());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag: {other}"));
+            }
+            path => {
+                if wav_path.is_some() {
+                    return Err("only one input WAV file is supported".to_string());
+                }
+                wav_path = Some(PathBuf::from(path));
+            }
+        }
+        i += 1;
+    }
+
+    let model_path = model_path.ok_or("--model is required")?;
+    let wav_path = wav_path.ok_or("input WAV path is required")?;
+    let vad_path = find_vad_path(vad_path, &model_path)?;
+
+    let mut models = tinyasr::Models::load_file(&model_path, &vad_path)
+        .map_err(|e| format!("failed to load TinyASR model: {e}"))?;
+    models.set_threads(threads);
+
+    let chosen_lang = match lang {
+        Some(l) if !l.trim().is_empty() => l,
+        _ => {
+            let langs = models.langs();
+            if langs.contains(&"ku-Sorani") {
+                "ku-Sorani".to_string()
+            } else {
+                langs.first().copied().ok_or("model exposes no languages")?.to_string()
+            }
+        }
+    };
+
+    let pcm = read_wav_16k_mono_f32(&wav_path)?;
+    let mut session = tinyasr::Session::new(&models, &chosen_lang, Default::default())
+        .map_err(|e| format!("failed to start TinyASR session: {e}"))?;
+
+    let mut words = Vec::new();
+    for chunk in pcm.chunks(1600) {
+        for ev in session.push(chunk) {
+            if let tinyasr::Event::Commit(ws) = ev {
+                for w in ws {
+                    if !w.text.is_empty() {
+                        words.push(w);
+                    }
+                }
+            }
+        }
+    }
+    for ev in session.finish() {
+        if let tinyasr::Event::Commit(ws) = ev {
+            for w in ws {
+                if !w.text.is_empty() {
+                    words.push(w);
+                }
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for w in words {
+        if !out.is_empty() && !w.join {
+            out.push(' ');
+        }
+        out.push_str(&w.text);
+    }
+    println!("text: {out}");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}

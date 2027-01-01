@@ -100,6 +100,30 @@ cp "$ROOT/assets/fonts/"*.ttf "$APPDIR/usr/share/fonts/deng-blood/"
 cp "$ROOT/assets/whisper-multilingual-tokenizer.json" "$APPDIR/assets/whisper-multilingual-tokenizer.json"
 cp -a "$ROOT/build/worker-dist/asr-worker" "$APPDIR/worker/asr-worker"
 
+TINYASR_BIN="${DENG_TINYASR_CLI:-}"
+if [[ -z "$TINYASR_BIN" ]]; then
+  for candidate in "$ROOT/build/tinyasr/tinyasr-cli" "$(command -v tinyasr-cli || true)" "$HOME/.local/bin/tinyasr-cli"; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      TINYASR_BIN="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -n "$TINYASR_BIN" && -x "$TINYASR_BIN" ]]; then
+  mkdir -p "$APPDIR/bin"
+  cp "$TINYASR_BIN" "$APPDIR/bin/tinyasr-cli"
+  chmod 755 "$APPDIR/bin/tinyasr-cli"
+  echo "Bundled tinyasr-cli: $TINYASR_BIN"
+fi
+for vad_candidate in "$ROOT/build/tinyasr/silero_vad.onnx" "$HOME/.local/share/deng/models/tinyasr-ku/silero_vad.onnx"; do
+  if [[ -f "$vad_candidate" ]]; then
+    mkdir -p "$APPDIR/bin"
+    cp "$vad_candidate" "$APPDIR/bin/silero_vad.onnx"
+    echo "Bundled silero_vad.onnx: $vad_candidate"
+    break
+  fi
+done
+
 if [[ -n "$MODEL_DIR" ]]; then
   if [[ ! -d "$MODEL_DIR" ]]; then
     echo "error: --with-model directory not found: $MODEL_DIR" >&2
