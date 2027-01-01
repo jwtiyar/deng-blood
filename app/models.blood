@@ -43,7 +43,7 @@ pub fn model_catalog() -> Vec<ModelPreset> {
         name: "Whisper Small CKB"
         format_tag: "CT2"
         size_label: "~215 MB"
-        description: "Best for accuracy on long recordings & meetings; slower on CPU."
+        description: "Best accuracy on short read speech; slower on CPU. Degrades on long recordings — prefer a TinyASR model for long audio."
         filename: ""
         url: "https://github.com/jwtiyar/deng/releases/download/model-v3/deng-model-ct2-ckb.zip"
     })
@@ -52,7 +52,7 @@ pub fn model_catalog() -> Vec<ModelPreset> {
         name: "TinyASR ku (Telegram)"
         format_tag: "TINYASR"
         size_label: "~37 MB"
-        description: "Fastest (~33x realtime). Best on long Sorani speech and rare words; can drop short greetings."
+        description: "Fastest. Best TinyASR for read speech & rare words; can drop short greetings."
         filename: "ku.tzf"
         url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/ku.tzf.gz"
     })
@@ -61,7 +61,7 @@ pub fn model_catalog() -> Vec<ModelPreset> {
         name: "TinyASR ckb-short (Fine-tuned)"
         format_tag: "TINYASR"
         size_label: "~37 MB"
-        description: "Fastest (~33x realtime). Best for short phrases & greetings; minor drift on rare words."
+        description: "Fastest. Best for very short greetings; some drift on read speech & rare words."
         filename: "ckb-short.tzf"
         url: "https://github.com/jwtiyar/deng/releases/download/models-tinyasr-v1/ckb-short.tzf.gz"
     })
@@ -70,7 +70,7 @@ pub fn model_catalog() -> Vec<ModelPreset> {
         name: "TinyASR ku-blend-0.85 (Soup)"
         format_tag: "TINYASR"
         size_label: "~37 MB"
-        description: "Fastest (~33x realtime). Best all-rounder — keeps short-phrase fixes and improves medium/long sentences."
+        description: "Fastest. Best all-rounder for dictation & long audio (lowest WER on 4-min streams); small read-speech cost."
         filename: "ku-blend-0.85.tzf"
         url: "https://github.com/jwtiyar/deng/releases/download/models-tinyasr-v1/ku-blend-0.85.tzf.gz"
     })
@@ -487,7 +487,7 @@ test "model catalog exposes four presets and matches installed entries" {
     assert !preset_in_list(presets[2], listed)
 
     let desc = describe_model_entry(ModelEntry { name: "ku", path: "/data/models/tinyasr-ku/ku.tzf", format: .TinyAsr, managed: false })
-    assert desc.starts_with("Fastest (~33x realtime)")
+    assert desc.starts_with("Fastest. Best TinyASR")
     assert describe_model_entry(gguf_entry).is_empty()
 }
 
