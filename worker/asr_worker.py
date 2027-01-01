@@ -51,10 +51,26 @@ def find_transcribe_cli() -> Path | None:
     return None
 
 
+def _bundled_bin_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    deng_root = os.environ.get("DENG_ROOT", "").strip()
+    if deng_root:
+        dirs.append(Path(deng_root) / "bin")
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        dirs.append(Path(meipass) / "bin")
+    dirs.append(Path(__file__).resolve().parent.parent / "bin")
+    return dirs
+
+
 def find_tinyasr_cli() -> Path | None:
     env_bin = os.environ.get("DENG_TINYASR_CLI", "").strip()
     if env_bin:
         candidate = Path(env_bin).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    for bdir in _bundled_bin_dirs():
+        candidate = bdir / "tinyasr-cli"
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
     found = shutil.which("tinyasr-cli")
@@ -63,6 +79,18 @@ def find_tinyasr_cli() -> Path | None:
     local = Path.home() / ".local" / "bin" / "tinyasr-cli"
     if local.is_file() and os.access(local, os.X_OK):
         return local
+    return None
+
+
+def find_silero_vad(model_path: Path) -> Path | None:
+    candidates = [
+        model_path.parent / "silero_vad.onnx",
+        model_path.parent.parent / "silero_vad.onnx",
+        *(bdir / "silero_vad.onnx" for bdir in _bundled_bin_dirs()),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
     return None
 
 
@@ -307,15 +335,19 @@ def main() -> int:
                 wav_path = Path(wav_name)
                 try:
                     write_pcm16_wav(wav_path, audio, sample_rate=16000)
+                    cmd = [
+                        str(tinyasr_cli),
+                        "--model",
+                        str(tzf_path),
+                        "--lang",
+                        os.environ.get("DENG_TINYASR_LANG") or detect_tzf_lang(tzf_path),
+                    ]
+                    vad_path = find_silero_vad(tzf_path)
+                    if vad_path is not None:
+                        cmd.extend(["--vad", str(vad_path)])
+                    cmd.append(str(wav_path))
                     proc = subprocess.run(
-                        [
-                            str(tinyasr_cli),
-                            "--model",
-                            str(tzf_path),
-                            "--lang",
-                            os.environ.get("DENG_TINYASR_LANG") or detect_tzf_lang(tzf_path),
-                            str(wav_path),
-                        ],
+                        cmd,
                         check=False,
                         capture_output=True,
                         text=True,

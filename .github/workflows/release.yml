@@ -147,6 +147,24 @@ jobs:
           blood check app/
           blood test app/
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build tinyasr-cli and fetch silero_vad.onnx
+        shell: bash
+        run: |
+          mkdir -p build/tinyasr
+          TINYASR_SRC="$RUNNER_TEMP/tinyasr-src"
+          rm -rf "$TINYASR_SRC"
+          git clone --depth 1 https://github.com/dkaraush/tinyasr.git "$TINYASR_SRC"
+          mkdir -p "$TINYASR_SRC/src/bin"
+          cp scripts/tinyasr-cli.rs "$TINYASR_SRC/src/bin/tinyasr-cli.rs"
+          cargo build --release --manifest-path "$TINYASR_SRC/Cargo.toml" --bin tinyasr-cli
+          cp "$TINYASR_SRC/target/release/tinyasr-cli" build/tinyasr/tinyasr-cli
+          chmod 755 build/tinyasr/tinyasr-cli
+          curl -fL --retry 3 -o "$RUNNER_TEMP/silero_vad.onnx.gz" \
+            https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz
+          gzip -dc "$RUNNER_TEMP/silero_vad.onnx.gz" > build/tinyasr/silero_vad.onnx
+
       - name: Package versioned Linux AppImage
         shell: bash
         run: |
