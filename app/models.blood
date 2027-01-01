@@ -599,3 +599,30 @@ test "validates GGUF header, imports models, lists CT2 and GGUF, and guards dele
         assert file_inside is .Err(ModelError.Invalid { .. })
     }
 }
+
+test "delete refuses a symlinked entry and leaves its target intact" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, NativeC } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-dellink-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let models_dir = std.path.join(root, "managed")
+        std.sys.Fs.make_dir_all(models_dir)?
+        let victim = std.path.join(models_dir, "ct2-ckb")
+        std.sys.Fs.make_dir_all(victim)?
+        std.sys.write_text(std.path.join(victim, "config.json"), "{}")?
+        std.sys.write_text(std.path.join(victim, "vocabulary.json"), "[]")?
+        std.sys.write_text(std.path.join(victim, "model.bin"), "x")?
+        // A .tzf entry swapped for a symlink to an in-store directory.
+        let link = std.path.join(models_dir, "ku.tzf")
+        std.sys.Fs.symlink(victim, link)?
+
+        assert can_delete_model(link, models_dir)
+        let rc = try delete_managed_model(link, models_dir, "")
+        assert rc is .Err(ModelError.Invalid { .. })
+        let still_there = std.sys.Fs.stat(std.path.join(victim, "model.bin")) catch { std.sys.IoError { .. } => {
+            assert false
+            return
+        } }
+        assert still_there.kind is .File
+    }
+}
