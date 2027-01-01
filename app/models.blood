@@ -361,7 +361,7 @@ pub fn can_delete_model(path: str, models_dir: str) -> bool {
 }
 
 pub fn delete_managed_model(path: str, models_dir: str, active_path: str) needs { std.sys.Fs } fails { ModelError } {
-    if !active_path.is_empty() && path == active_path {
+    if !active_path.is_empty() && (path == active_path || active_path.starts_with("${path}/")) {
         fail ModelError.Invalid { detail: "Switch to another model before deleting the active model." }
     }
     if !can_delete_model(path, models_dir) {
@@ -579,5 +579,13 @@ test "validates GGUF header, imports models, lists CT2 and GGUF, and guards dele
         delete_managed_model(preset_tzf, models_dir, "") catch { _ => { assert false; return } }
         assert list_models(models_dir, asr_root).len() == 2
         assert !can_delete_model(std.path.join(asr_root, "ct2-ckb"), models_dir)
+
+        // Deleting a folder that contains the active model must be refused.
+        let bundle_dir = std.path.join(models_dir, "ct2-bundle")
+        std.sys.Fs.make_dir_all(bundle_dir)?
+        std.sys.write_text(std.path.join(bundle_dir, "model.bin"), "x")?
+        let active_inside = std.path.join(bundle_dir, "model.bin")
+        let refused = try delete_managed_model(bundle_dir, models_dir, active_inside)
+        assert refused is .Err(ModelError.Invalid { .. })
     }
 }
