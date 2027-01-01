@@ -357,7 +357,18 @@ pub fn can_delete_model(path: str, models_dir: str) -> bool {
         return false
     }
     let prefix = if models_dir.ends_with("/") { models_dir.clone() } else { "${models_dir}/" }
-    path.starts_with(prefix)
+    if !path.starts_with(prefix) {
+        return false
+    }
+    // Parent traversal can skip the component checks and resolve through
+    // a symlink to a different file; refuse it outright.
+    let rel_parts = path[prefix.len()..path.len()].clone().split("/")
+    for i in 0..rel_parts.len() {
+        if rel_parts[i] == ".." {
+            return false
+        }
+    }
+    true
 }
 
 // Every folder between the models dir and the target must be a real
@@ -690,5 +701,24 @@ test "delete refuses stale type-swapped entries and symlinked folders" {
             return
         } }
         assert victim_st.kind is .File
+    }
+}
+
+test "can_delete_model refuses parent traversal through symlinks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, NativeC } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-trav-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let models_dir = std.path.join(root, "managed")
+        std.sys.Fs.make_dir_all(models_dir)?
+        // link resolves elsewhere; ".." after it would skip the component
+        // checks and make the OS resolve to a different file.
+        let outside = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.symlink(outside, std.path.join(models_dir, "link"))?
+        let through = std.path.join(std.path.join(std.path.join(models_dir, "link"), ".."), "real-model.tzf")
+        assert !can_delete_model(through, models_dir)
+        // Plain in-store paths still delete.
+        assert can_delete_model(std.path.join(models_dir, "ku.tzf"), models_dir)
     }
 }
