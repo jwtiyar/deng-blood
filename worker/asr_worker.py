@@ -84,9 +84,9 @@ def find_tinyasr_cli() -> Path | None:
 
 def find_silero_vad(model_path: Path) -> Path | None:
     candidates = [
+        *(bdir / "silero_vad.onnx" for bdir in _bundled_bin_dirs()),
         model_path.parent / "silero_vad.onnx",
         model_path.parent.parent / "silero_vad.onnx",
-        *(bdir / "silero_vad.onnx" for bdir in _bundled_bin_dirs()),
     ]
     for candidate in candidates:
         if candidate.is_file():

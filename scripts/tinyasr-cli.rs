@@ -9,22 +9,27 @@ fn read_wav_16k_mono_f32(path: &Path) -> Result<Vec<f32>, String> {
     if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return Err("expected RIFF/WAVE file".to_string());
     }
+    let riff_size = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
+    let container_end = 8usize
+        .checked_add(riff_size)
+        .filter(|&e| e >= 12 && e <= b.len())
+        .ok_or_else(|| "invalid or truncated RIFF container size".to_string())?;
     let mut off = 12usize;
     let mut audio_fmt = 0u16;
     let mut sr = 0u32;
     let mut ch = 0u16;
     let mut bits = 0u16;
     let mut has_fmt = false;
-    while off < b.len() {
+    while off < container_end {
         let hdr_end = off
             .checked_add(8)
-            .filter(|&end| end <= b.len())
+            .filter(|&end| end <= container_end)
             .ok_or_else(|| "truncated WAV chunk header".to_string())?;
         let id = &b[off..off + 4];
         let sz = u32::from_le_bytes([b[off + 4], b[off + 5], b[off + 6], b[off + 7]]) as usize;
         let end = hdr_end
             .checked_add(sz)
-            .filter(|&e| e <= b.len())
+            .filter(|&e| e <= container_end)
             .ok_or_else(|| "truncated WAV chunk data".to_string())?;
         let data = &b[hdr_end..end];
         if id == b"fmt " {
@@ -69,6 +74,14 @@ fn find_vad_path(explicit: Option<PathBuf>, model_path: &Path) -> Result<PathBuf
             Err(format!("VAD model not found: {}", p.display()))
         };
     }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let beside_exe = exe_dir.join("silero_vad.onnx");
+            if beside_exe.is_file() {
+                return Ok(beside_exe);
+            }
+        }
+    }
     if let Some(dir) = model_path.parent() {
         let sibling = dir.join("silero_vad.onnx");
         if sibling.is_file() {
@@ -81,19 +94,11 @@ fn find_vad_path(explicit: Option<PathBuf>, model_path: &Path) -> Result<PathBuf
             }
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let beside_exe = exe_dir.join("silero_vad.onnx");
-            if beside_exe.is_file() {
-                return Ok(beside_exe);
-            }
-        }
-    }
     Err("silero_vad.onnx not found next to model or tinyasr-cli; pass --vad <path>".to_string())
 }
 
 fn run() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let mut model_path: Option<PathBuf> = None;
     let mut vad_path: Option<PathBuf> = None;
     let mut lang: Option<String> = None;
@@ -102,40 +107,47 @@ fn run() -> Result<(), String> {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--model" => {
+        match args[i].to_str() {
+            Some("--model") => {
                 i += 1;
                 model_path = Some(PathBuf::from(args.get(i).ok_or("--model requires a path")?));
             }
-            "--vad" => {
+            Some("--vad") => {
                 i += 1;
                 vad_path = Some(PathBuf::from(args.get(i).ok_or("--vad requires a path")?));
             }
-            "--lang" => {
+            Some("--lang") => {
                 i += 1;
-                lang = Some(args.get(i).ok_or("--lang requires a language code")?.clone());
+                let val = args
+                    .get(i)
+                    .ok_or("--lang requires a language code")?
+                    .to_str()
+                    .ok_or("--lang must be valid UTF-8")?;
+                lang = Some(val.to_string());
             }
-            "--threads" => {
+            Some("--threads") => {
                 i += 1;
                 threads = args
                     .get(i)
                     .ok_or("--threads requires a number")?
+                    .to_str()
+                    .ok_or("invalid --threads value")?
                     .parse::<usize>()
                     .map_err(|_| "invalid --threads value".to_string())?
                     .clamp(1, 16);
             }
-            "-h" | "--help" => {
+            Some("-h") | Some("--help") => {
                 println!("Usage: tinyasr-cli --model <model.tzf> [--vad <silero_vad.onnx>] [--lang <code>] [--threads N] <audio.wav>");
                 return Ok(());
             }
-            other if other.starts_with('-') => {
+            Some(other) if other.starts_with('-') => {
                 return Err(format!("unknown flag: {other}"));
             }
-            path => {
+            _ => {
                 if wav_path.is_some() {
                     return Err("only one input WAV file is supported".to_string());
                 }
-                wav_path = Some(PathBuf::from(path));
+                wav_path = Some(PathBuf::from(&args[i]));
             }
         }
         i += 1;
