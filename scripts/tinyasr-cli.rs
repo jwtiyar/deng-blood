@@ -10,28 +10,53 @@ fn read_wav_16k_mono_f32(path: &Path) -> Result<Vec<f32>, String> {
         return Err("expected RIFF/WAVE file".to_string());
     }
     let mut off = 12usize;
+    let mut audio_fmt = 0u16;
     let mut sr = 0u32;
     let mut ch = 0u16;
     let mut bits = 0u16;
-    while off + 8 <= b.len() {
+    let mut has_fmt = false;
+    while off < b.len() {
+        let hdr_end = off
+            .checked_add(8)
+            .filter(|&end| end <= b.len())
+            .ok_or_else(|| "truncated WAV chunk header".to_string())?;
         let id = &b[off..off + 4];
         let sz = u32::from_le_bytes([b[off + 4], b[off + 5], b[off + 6], b[off + 7]]) as usize;
-        let end = off + 8 + sz.min(b.len() - off - 8);
-        let data = &b[off + 8..end];
-        if id == b"fmt " && data.len() >= 16 {
+        let end = hdr_end
+            .checked_add(sz)
+            .filter(|&e| e <= b.len())
+            .ok_or_else(|| "truncated WAV chunk data".to_string())?;
+        let data = &b[hdr_end..end];
+        if id == b"fmt " {
+            if data.len() < 16 {
+                return Err(format!("WAV fmt chunk too short: {} bytes", data.len()));
+            }
+            audio_fmt = u16::from_le_bytes([data[0], data[1]]);
             ch = u16::from_le_bytes([data[2], data[3]]);
             sr = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
             bits = u16::from_le_bytes([data[14], data[15]]);
+            has_fmt = true;
         } else if id == b"data" {
+            if !has_fmt {
+                return Err("WAV data chunk appeared before fmt chunk".to_string());
+            }
+            if audio_fmt != 1 {
+                return Err(format!("expected uncompressed PCM WAV (format 1), got format {audio_fmt}"));
+            }
             if sr != 16000 || ch != 1 || bits != 16 {
                 return Err(format!("expected 16kHz mono 16-bit PCM WAV, got sr={sr} ch={ch} bits={bits}"));
+            }
+            if data.len() % 2 != 0 {
+                return Err(format!("misaligned PCM16 WAV data length: {} bytes", data.len()));
             }
             return Ok(data
                 .chunks_exact(2)
                 .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
                 .collect());
         }
-        off += 8 + sz + (sz & 1);
+        off = end
+            .checked_add(sz & 1)
+            .ok_or_else(|| "WAV chunk offset overflow".to_string())?;
     }
     Err("WAV missing data chunk".to_string())
 }
@@ -56,7 +81,15 @@ fn find_vad_path(explicit: Option<PathBuf>, model_path: &Path) -> Result<PathBuf
             }
         }
     }
-    Err("silero_vad.onnx not found next to model; pass --vad <path>".to_string())
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let beside_exe = exe_dir.join("silero_vad.onnx");
+            if beside_exe.is_file() {
+                return Ok(beside_exe);
+            }
+        }
+    }
+    Err("silero_vad.onnx not found next to model or tinyasr-cli; pass --vad <path>".to_string())
 }
 
 fn run() -> Result<(), String> {
