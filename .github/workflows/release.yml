@@ -151,19 +151,29 @@ jobs:
 
       - name: Build tinyasr-cli and fetch silero_vad.onnx
         shell: bash
+        env:
+          TINYASR_COMMIT: "82df8aaa266baacd80f54f80459028dd24e55b31"
+          SILERO_HF_REV: "688bb321efd4609a4ff1378647faba0a6ce4e48e"
+          SILERO_GZ_SHA256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13"
+          SILERO_ONNX_SHA256: "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
         run: |
           mkdir -p build/tinyasr
           TINYASR_SRC="$RUNNER_TEMP/tinyasr-src"
           rm -rf "$TINYASR_SRC"
-          git clone --depth 1 https://github.com/dkaraush/tinyasr.git "$TINYASR_SRC"
+          git init "$TINYASR_SRC"
+          git -C "$TINYASR_SRC" remote add origin https://github.com/dkaraush/tinyasr.git
+          git -C "$TINYASR_SRC" fetch --depth 1 origin "$TINYASR_COMMIT"
+          git -C "$TINYASR_SRC" checkout --detach FETCH_HEAD
           mkdir -p "$TINYASR_SRC/src/bin"
           cp scripts/tinyasr-cli.rs "$TINYASR_SRC/src/bin/tinyasr-cli.rs"
           cargo build --release --manifest-path "$TINYASR_SRC/Cargo.toml" --bin tinyasr-cli
           cp "$TINYASR_SRC/target/release/tinyasr-cli" build/tinyasr/tinyasr-cli
           chmod 755 build/tinyasr/tinyasr-cli
           curl -fL --retry 3 -o "$RUNNER_TEMP/silero_vad.onnx.gz" \
-            https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz
+            "https://huggingface.co/TelegramMessenger/TinyASR/resolve/${SILERO_HF_REV}/models/silero_vad.onnx.gz"
+          echo "${SILERO_GZ_SHA256}  ${RUNNER_TEMP}/silero_vad.onnx.gz" | sha256sum -c -
           gzip -dc "$RUNNER_TEMP/silero_vad.onnx.gz" > build/tinyasr/silero_vad.onnx
+          echo "${SILERO_ONNX_SHA256}  build/tinyasr/silero_vad.onnx" | sha256sum -c -
 
       - name: Package versioned Linux AppImage
         shell: bash

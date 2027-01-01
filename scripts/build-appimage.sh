@@ -99,6 +99,11 @@ cp -L "$PA_SO" "$APPDIR/usr/lib/libportaudio.so.2"
 cp "$ROOT/assets/fonts/"*.ttf "$APPDIR/usr/share/fonts/deng-blood/"
 cp "$ROOT/assets/whisper-multilingual-tokenizer.json" "$APPDIR/assets/whisper-multilingual-tokenizer.json"
 cp -a "$ROOT/build/worker-dist/asr-worker" "$APPDIR/worker/asr-worker"
+mkdir -p "$APPDIR/usr/share/doc/deng-blood"
+cp "$ROOT/LICENSE" "$APPDIR/usr/share/doc/deng-blood/LICENSE"
+if [[ -f "$ROOT/THIRD_PARTY_NOTICES.md" ]]; then
+  cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APPDIR/usr/share/doc/deng-blood/THIRD_PARTY_NOTICES.md"
+fi
 
 TINYASR_BIN="${DENG_TINYASR_CLI:-}"
 if [[ -z "$TINYASR_BIN" ]]; then
