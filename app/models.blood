@@ -360,6 +360,24 @@ pub fn can_delete_model(path: str, models_dir: str) -> bool {
     path.starts_with(prefix)
 }
 
+// Every folder between the models dir and the target must be a real
+// directory: lstat-style stat does not report .Dir for a symlinked
+// folder, so a swapped intermediate cannot redirect deletion.
+priv fn components_are_real_dirs(models_dir: str, path: str) -> bool needs { std.sys.Fs } {
+    let prefix = if models_dir.ends_with("/") { models_dir.clone() } else { "${models_dir}/" }
+    if !path.starts_with(prefix) { return false }
+    let rel_parts = path[prefix.len()..path.len()].clone().split("/")
+    if rel_parts.len() < 2 { return true }
+    let base = if models_dir.ends_with("/") { models_dir[0..models_dir.len() - 1].clone() } else { models_dir.clone() }
+    let probe = base
+    for i in 0..rel_parts.len() - 1 {
+        probe = "${probe}/${rel_parts[i]}"
+        let st = std.sys.Fs.stat(probe) catch { std.sys.IoError { .. } => { return false } }
+        if !(st.kind is .Dir) { return false }
+    }
+    true
+}
+
 pub fn delete_managed_model(path: str, models_dir: str, active_path: str) needs { std.sys.Fs } fails { ModelError } {
     if !active_path.is_empty() {
         let prefix = if path.ends_with("/") { path.clone() } else { "${path}/" }
@@ -373,16 +391,28 @@ pub fn delete_managed_model(path: str, models_dir: str, active_path: str) needs 
     if !can_delete_model(path, models_dir) {
         fail ModelError.Invalid { detail: "Only models in Deng's models folder can be deleted." }
     }
+    if !components_are_real_dirs(models_dir, path) {
+        fail ModelError.Invalid { detail: "Refusing to delete through a symlinked folder." }
+    }
     let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => {
         fail ModelError.NotFound { detail: "Model not found: ${path}" }
     } }
+    let expects_file = ends_with_tzf(path) || ends_with_gguf(path)
     if st.kind is .File {
+        if !expects_file {
+            // A stale entry must not delete an unexpected file.
+            fail ModelError.Invalid { detail: "Refusing to delete unexpected file entry: ${path}" }
+        }
         std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {
             fail ModelError.Invalid { detail: "Could not delete file: ${path}" }
         } }
         return
     }
     if st.kind is .Dir {
+        if expects_file {
+            // A stale .tzf/.gguf entry replaced by a folder must not rmtree it.
+            fail ModelError.Invalid { detail: "Refusing to delete unexpected folder entry: ${path}" }
+        }
         std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => {
             fail ModelError.Invalid { detail: "Could not delete folder: ${path}" }
         } }
@@ -624,5 +654,41 @@ test "delete refuses a symlinked entry and leaves its target intact" {
             return
         } }
         assert still_there.kind is .File
+    }
+}
+
+test "delete refuses stale type-swapped entries and symlinked folders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, NativeC } {
+        let tmp = std.r#test.TempDir.with_prefix("deng-stale-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let models_dir = std.path.join(root, "managed")
+        std.sys.Fs.make_dir_all(models_dir)?
+
+        // Stale .tzf entry replaced by an unrelated folder: no rmtree.
+        let stale = std.path.join(models_dir, "ku.tzf")
+        std.sys.Fs.make_dir_all(stale)?
+        std.sys.write_text(std.path.join(stale, "unrelated.txt"), "keep")?
+        let stale_rc = try delete_managed_model(stale, models_dir, "")
+        assert stale_rc is .Err(ModelError.Invalid { .. })
+        let kept = std.sys.Fs.stat(std.path.join(stale, "unrelated.txt")) catch { std.sys.IoError { .. } => {
+            assert false
+            return
+        } }
+        assert kept.kind is .File
+
+        // Intermediate folder swapped for a symlink at the store root:
+        // entry paths through it would resolve to other in-store models.
+        let victim = std.path.join(models_dir, "real-model.tzf")
+        std.sys.write_text(victim, "TZF7\x00\x00\x00\x00")?
+        std.sys.Fs.symlink(models_dir, std.path.join(models_dir, "tinyasr-ku"))?
+        let through = std.path.join(std.path.join(models_dir, "tinyasr-ku"), "real-model.tzf")
+        let redirect_rc = try delete_managed_model(through, models_dir, "")
+        assert redirect_rc is .Err(ModelError.Invalid { .. })
+        let victim_st = std.sys.Fs.stat(victim) catch { std.sys.IoError { .. } => {
+            assert false
+            return
+        } }
+        assert victim_st.kind is .File
     }
 }
