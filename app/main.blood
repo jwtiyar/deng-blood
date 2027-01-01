@@ -545,6 +545,7 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
                                         host.app.models_downloading = true
                                         host.app.models_dl_name = preset.name.clone()
                                         host.app.models_dl_percent = -1
+                                        host.app.models_dl_cancelling = false
                                         host.app.models_status = "Downloading ${preset.name}…"
                                     }
                                 }
@@ -553,6 +554,7 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
                     }
                     .ModelsDownloadCancel => {
                         if download_status() == 1 {
+                            host.app.models_dl_cancelling = true
                             host.app.models_status = "Cancelling…"
                             let _ = download_cancel()
                             needs_redraw = true
@@ -643,9 +645,13 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
             let pct = download_progress()
             if pct >= 0 {
                 host.app.models_dl_percent = pct
-                let name = host.app.models_dl_name.clone()
-                if !name.is_empty() {
-                    host.app.models_status = "Downloading ${name}… ${pct}%"
+                // While cancelling, keep the "Cancelling…" notice instead of
+                // letting the progress poll overwrite it.
+                if !host.app.models_dl_cancelling {
+                    let name = host.app.models_dl_name.clone()
+                    if !name.is_empty() {
+                        host.app.models_status = "Downloading ${name}… ${pct}%"
+                    }
                 }
             } else {
                 host.app.models_dl_percent = -1
@@ -656,6 +662,7 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
             let taken = download_take()
             host.app.models_downloading = false
             host.app.models_dl_percent = -1
+            host.app.models_dl_cancelling = false
             match taken {
                 .Some(detail) => {
                     if dl_st == 2 {

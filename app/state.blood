@@ -79,6 +79,7 @@ pub struct DengState {
     pub models_downloading: bool = false
     pub models_dl_name: str = ""
     pub models_dl_percent: i32 = -1
+    pub models_dl_cancelling: bool = false
     pub models_dir: str = ""
     pub asr_root: str = ""
     pub active_model_path: str = ""

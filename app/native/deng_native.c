@@ -1273,7 +1273,11 @@ static void *download_thread_main(void *arg) {
             close(ofd);
             have_tmp_out = true;
             char *gzip_argv[] = { "gzip", "-dc", tmp_dl, NULL };
-            int grc = run_child(gzip_argv, tmp_out);
+            int grc = run_child_cancelable(gzip_argv, tmp_out);
+            if (atomic_load_explicit(&g_dl_cancel, memory_order_relaxed)) {
+                dl_finish(4, "Download cancelled.");
+                goto cleanup;
+            }
             if (grc != 0) {
                 snprintf(msg, sizeof(msg), "Unpacking failed (gzip exit %d).", grc);
                 dl_finish(3, msg);
@@ -1287,6 +1291,11 @@ static void *download_thread_main(void *arg) {
         }
         if (!tzf_path_ok(candidate)) {
             dl_finish(3, "Downloaded file is not a valid TinyASR model.");
+            goto cleanup;
+        }
+        // Last cooperative checkpoint before committing the install rename.
+        if (atomic_load_explicit(&g_dl_cancel, memory_order_relaxed)) {
+            dl_finish(4, "Download cancelled.");
             goto cleanup;
         }
         if (rename(candidate, job->dest) != 0) {
@@ -1305,7 +1314,11 @@ static void *download_thread_main(void *arg) {
         }
         have_tmp_dir = true;
         char *unzip_argv[] = { "unzip", "-o", tmp_dl, "-d", tmp_dir, NULL };
-        int urc = run_child(unzip_argv, "/dev/null");
+        int urc = run_child_cancelable(unzip_argv, "/dev/null");
+        if (atomic_load_explicit(&g_dl_cancel, memory_order_relaxed)) {
+            dl_finish(4, "Download cancelled.");
+            goto cleanup;
+        }
         if (urc != 0) {
             snprintf(msg, sizeof(msg), "Extraction failed (unzip exit %d). Is unzip installed?", urc);
             dl_finish(3, msg);
@@ -1313,6 +1326,11 @@ static void *download_thread_main(void *arg) {
         }
         if (!locate_ckpt_dir(tmp_dir, src_dir, sizeof(src_dir))) {
             dl_finish(3, "Model archive did not contain a CTranslate2 checkpoint.");
+            goto cleanup;
+        }
+        // Last cooperative checkpoint before committing the install rename.
+        if (atomic_load_explicit(&g_dl_cancel, memory_order_relaxed)) {
+            dl_finish(4, "Download cancelled.");
             goto cleanup;
         }
         if (rename(src_dir, job->dest) != 0) {
