@@ -28,6 +28,23 @@ Rendered headlessly with `--headless-render` (see [Commands](#commands)).
 - `app/bridge.blood` and `app/native/deng_native.c` provide the POSIX C23 FFI bridge for PortAudio 16 kHz mono capture and playback and the persistent stdio JSONL worker pipe.
 - `worker/asr_worker.py` runs offline `faster-whisper` with CTranslate2 (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `language="fa"`, `beam_size=5`, `vad_filter=True`).
 
+## Models
+
+The **AVAILABLE TO DOWNLOAD** section of the Models overlay lists every offline model with one-click download and switching. Descriptions are backed by a held-out WER/CER evaluation (tables and methodology: [Hugging Face `jwtiyar/tinyasr-ckb`](https://huggingface.co/jwtiyar/tinyasr-ckb)).
+
+| Model | Size | Best for |
+|---|---|---|
+| Whisper Small CKB (`ct2-ckb`) | ~215 MB | Best accuracy on short read speech; slower on CPU. Degrades on long recordings — prefer a TinyASR model for long audio. |
+| TinyASR ku (Telegram, baseline) | ~37 MB | Fastest. Best TinyASR for read speech & rare words; can drop short greetings. |
+| TinyASR ckb-short (fine-tuned) | ~37 MB | Fastest. Best for very short greetings; some drift on read speech & rare words. |
+| TinyASR ku-blend-0.85 (soup) | ~37 MB | Fastest. Best all-rounder for dictation & long audio (lowest WER on 4-minute streams); small read-speech cost. |
+
+Standalone downloads (identical files, no app required):
+
+- `ckb-short.tzf.gz` and `ku-blend-0.85.tzf.gz` — [GitHub release `models-tinyasr-v1`](https://github.com/jwtiyar/deng/releases/tag/models-tinyasr-v1) and [Hugging Face `jwtiyar/tinyasr-ckb`](https://huggingface.co/jwtiyar/tinyasr-ckb)
+- `ku.tzf.gz` (unmodified baseline) — [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR)
+- Whisper Small CKB checkpoint (`deng-model-ct2-ckb.zip`) — [GitHub release `model-v3`](https://github.com/jwtiyar/deng/releases/tag/model-v3)
+
 ## Prerequisites on Linux
 
 - Blood `0.0.25` at `~/.blood/bin/blood` and Clang 16 or newer (tested with `23.1.5`).
