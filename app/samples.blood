@@ -171,7 +171,7 @@ pub fn override_sample(
     relative_path: str,
     sentence: str,
 ) -> SampleSave needs { std.sys.Fs } fails { SampleError } {
-    if relative_path.is_empty() || relative_path.contains("\t") || has_control(relative_path) {
+    if relative_path.is_empty() || relative_path.contains("\t") || relative_path.contains("..") || has_control(relative_path) {
         fail SampleError.Failed { detail: "Saved sample path is invalid." }
     }
     if !relative_path.starts_with("clips/") || relative_path.len() <= 6u64 {

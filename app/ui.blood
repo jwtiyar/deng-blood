@@ -1408,7 +1408,9 @@ test "models overlay shows progress bar and dispatches Cancel while downloading"
     w.input_with(mut spy, .Down { x: cx, y: cy }, download_spy_draw, download_spy_on)
     w.input_with(mut spy, .Up { x: cx, y: cy }, download_spy_draw, download_spy_on)
     assert spy.cancels == 1
-}test "Ctrl+Shift+Space primary modifier dispatches RecordToggle" {
+}
+
+test "Ctrl+Shift+Space primary modifier dispatches RecordToggle" {
     let spy = RecordSpy { state: DengState { phase: .Idle, model_name: "ct2-ckb", notice: "Ready" } }
     let w = ui.Scene.open<Msg>(128u64, 1040.0, 760.0)
     let sh = ui.FakeShell {}

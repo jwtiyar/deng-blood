@@ -277,20 +277,26 @@ static void *play_worker(void *arg) {
     return NULL;
 }
 
+static pthread_mutex_t g_play_mu = PTHREAD_MUTEX_INITIALIZER;
+
 int32_t deng_audio_play_last(void) {
+    pthread_mutex_lock(&g_play_mu);
     deng_audio_stop_play();
     if (deng_audio_init() != 0) {
+        pthread_mutex_unlock(&g_play_mu);
         return -1;
     }
     pthread_mutex_lock(&g_audio_mu);
     uint64_t count = atomic_load_explicit(&g_sample_count, memory_order_acquire);
     if (count == 0 || atomic_load_explicit(&g_recording, memory_order_acquire)) {
         pthread_mutex_unlock(&g_audio_mu);
+        pthread_mutex_unlock(&g_play_mu);
         return -2;
     }
     float *copy = (float *)realloc(g_play_buf, count * sizeof(float));
     if (!copy) {
         pthread_mutex_unlock(&g_audio_mu);
+        pthread_mutex_unlock(&g_play_mu);
         return -3;
     }
     g_play_buf = copy;
@@ -301,10 +307,12 @@ int32_t deng_audio_play_last(void) {
     if (pthread_create(&g_play_thread, NULL, play_worker, NULL) != 0) {
         atomic_store_explicit(&g_playing, false, memory_order_release);
         pthread_mutex_unlock(&g_audio_mu);
+        pthread_mutex_unlock(&g_play_mu);
         return -4;
     }
     g_play_thread_alive = true;
     pthread_mutex_unlock(&g_audio_mu);
+    pthread_mutex_unlock(&g_play_mu);
     return 0;
 }
 
@@ -711,12 +719,30 @@ int32_t deng_asr_transcribe_last(int32_t hotwords_enabled) {
         return -4;
     }
 
-    char cmd[768];
+    char esc_tmpl[1024];
+    size_t ei = 0;
+    for (size_t i = 0; tmpl[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)tmpl[i];
+        if (c == '"' || c == '\\') {
+            if (ei + 2 >= sizeof(esc_tmpl)) { unlink(tmpl); return -5; }
+            esc_tmpl[ei++] = '\\';
+            esc_tmpl[ei++] = (char)c;
+        } else if (c < 0x20) {
+            if (ei + 6 >= sizeof(esc_tmpl)) { unlink(tmpl); return -5; }
+            ei += (size_t)snprintf(esc_tmpl + ei, sizeof(esc_tmpl) - ei, "\\u%04x", c);
+        } else {
+            if (ei + 1 >= sizeof(esc_tmpl)) { unlink(tmpl); return -5; }
+            esc_tmpl[ei++] = (char)c;
+        }
+    }
+    esc_tmpl[ei] = '\0';
+
+    char cmd[1280];
     int clen = snprintf(
         cmd,
         sizeof(cmd),
         "{\"cmd\":\"transcribe\",\"pcm_path\":\"%s\",\"hotwords\":%s}\n",
-        tmpl,
+        esc_tmpl,
         hotwords_enabled ? "true" : "false"
     );
     if (clen <= 0 || (size_t)clen >= sizeof(cmd)) {
@@ -867,7 +893,6 @@ int32_t deng_validate_gguf_header(const uint8_t *path_ptr, size_t path_len) {
 
 static pthread_mutex_t g_pick_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int32_t g_pick_state = 0; // 0=idle, 1=running, 2=ready, 3=cancelled/error
-static int32_t g_pick_dir_mode = 0;
 static char g_pick_path[4096];
 static size_t g_pick_len = 0;
 
@@ -978,7 +1003,6 @@ int32_t deng_pick_model_start(int32_t dir_mode) {
     job->dir_mode = dir_mode;
 
     pthread_mutex_lock(&g_pick_mu);
-    g_pick_dir_mode = dir_mode;
     g_pick_len = 0;
     atomic_store_explicit(&g_pick_state, 1, memory_order_release);
     pthread_mutex_unlock(&g_pick_mu);
@@ -1214,27 +1238,51 @@ static void *download_thread_main(void *arg) {
 
     // Ask the server for the size first so the UI can show a percentage.
     char head_path[4200];
-    snprintf(head_path, sizeof(head_path), "%s.head", tmp_dl);
-    char *head_argv[] = { "curl", "-fsIL", job->url, NULL };
-    int hrc = run_child(head_argv, head_path);
-    if (hrc == 0) {
-        FILE *hf = fopen(head_path, "r");
-        if (hf) {
-            char line[512];
-            long len = 0;
-            while (fgets(line, sizeof(line), hf)) {
-                if (starts_ci(line, "content-length:")) {
-                    long parsed = strtol(line + 15, NULL, 10);
-                    if (parsed > 0) len = parsed;
+    snprintf(head_path, sizeof(head_path), "%s/.deng-head-XXXXXX", job->parent);
+    int hfd = mkstemp(head_path);
+    if (hfd >= 0) {
+        close(hfd);
+        char *head_argv[] = {
+            "curl", "-fsIL",
+            "--proto", "=https",
+            "--proto-redir", "=https",
+            "--max-redirs", "5",
+            "--connect-timeout", "15",
+            "--max-time", "30",
+            job->url,
+            NULL,
+        };
+        int hrc = run_child(head_argv, head_path);
+        if (hrc == 0) {
+            FILE *hf = fopen(head_path, "r");
+            if (hf) {
+                char line[512];
+                long len = 0;
+                while (fgets(line, sizeof(line), hf)) {
+                    if (starts_ci(line, "content-length:")) {
+                        long parsed = strtol(line + 15, NULL, 10);
+                        if (parsed > 0) len = parsed;
+                    }
                 }
+                fclose(hf);
+                if (len > 0) atomic_store_explicit(&g_dl_total, len, memory_order_relaxed);
             }
-            fclose(hf);
-            if (len > 0) atomic_store_explicit(&g_dl_total, len, memory_order_relaxed);
         }
+        unlink(head_path);
     }
-    unlink(head_path);
 
-    char *curl_argv[] = { "curl", "-fsSL", job->url, "-o", tmp_dl, NULL };
+    char *curl_argv[] = {
+        "curl", "-fsSL",
+        "--proto", "=https",
+        "--proto-redir", "=https",
+        "--max-redirs", "5",
+        "--connect-timeout", "15",
+        "--max-time", "600",
+        "--max-filesize", "1073741824",
+        job->url,
+        "-o", tmp_dl,
+        NULL,
+    };
     int rc = run_child_cancelable(curl_argv, NULL);
     pthread_mutex_lock(&g_dl_mu);
     g_dl_tmp[0] = '\0';
@@ -1253,7 +1301,7 @@ static void *download_thread_main(void *arg) {
         // TinyASR: gunzip when the payload is gzip, validate, then rename.
         uint8_t magic[2] = { 0, 0 };
         size_t got = 0;
-        int tfd = open(tmp_dl, O_RDONLY);
+        int tfd = open(tmp_dl, O_RDONLY | O_NOFOLLOW);
         if (tfd >= 0) {
             while (got < sizeof(magic)) {
                 ssize_t r = read(tfd, magic + got, sizeof(magic) - got);
@@ -1306,6 +1354,108 @@ static void *download_thread_main(void *arg) {
         have_tmp_out = false;
         dl_finish(2, job->dest);
     } else {
+        // CT2 zip: pre-validate archive members (symlinks, traversal, count, total size).
+        char list_path[4200];
+        snprintf(list_path, sizeof(list_path), "%s/.deng-ziplist-XXXXXX", job->parent);
+        int lfd = mkstemp(list_path);
+        if (lfd < 0) {
+            dl_finish(3, "Could not create a temp file to inspect the archive.");
+            goto cleanup;
+        }
+        close(lfd);
+        char *list_argv[] = { "unzip", "-Z", "-s", tmp_dl, NULL };
+        int lrc = run_child_cancelable(list_argv, list_path);
+        if (atomic_load_explicit(&g_dl_cancel, memory_order_relaxed)) {
+            unlink(list_path);
+            dl_finish(4, "Download cancelled.");
+            goto cleanup;
+        }
+        if (lrc != 0) {
+            unlink(list_path);
+            snprintf(msg, sizeof(msg), "Could not inspect archive (unzip exit %d).", lrc);
+            dl_finish(3, msg);
+            goto cleanup;
+        }
+        FILE *lf = fopen(list_path, "r");
+        if (!lf) {
+            unlink(list_path);
+            dl_finish(3, "Could not read archive listing.");
+            goto cleanup;
+        }
+        const uint64_t MAX_ZIP_MEMBERS = 1024;
+        const uint64_t MAX_ZIP_BYTES = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        uint64_t member_count = 0;
+        uint64_t total_uncomp = 0;
+        bool zip_ok = true;
+        char zline[4096];
+        while (fgets(zline, sizeof(zline), lf)) {
+            // Member lines start with a 10-char mode string (e.g. "-rw-r--r--", "lrwxrwxrwx", "drwxr-xr-x").
+            if (strlen(zline) < 20) continue;
+            char m0 = zline[0];
+            if (m0 != '-' && m0 != '?' && m0 != 'd' && m0 != 'l' && m0 != 'b' && m0 != 'c' && m0 != 'p' && m0 != 's') {
+                continue;
+            }
+            // Reject symlinks and special device/fifo/socket entries.
+            if (m0 == 'l' || m0 == 'b' || m0 == 'c' || m0 == 'p' || m0 == 's') {
+                zip_ok = false;
+                snprintf(msg, sizeof(msg), "Refusing archive containing symlink or special file.");
+                break;
+            }
+            member_count++;
+            if (member_count > MAX_ZIP_MEMBERS) {
+                zip_ok = false;
+                snprintf(msg, sizeof(msg), "Refusing archive with too many entries.");
+                break;
+            }
+            // Parse 8 whitespace-separated columns: mode ver os size type method date time <filename>
+            char *p = zline;
+            uint64_t entry_size = 0;
+            bool parsed_ok = true;
+            for (int col = 0; col < 8; col++) {
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p == '\0' || *p == '\n') { parsed_ok = false; break; }
+                char *tok_start = p;
+                while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
+                if (col == 3) {
+                    entry_size = strtoull(tok_start, NULL, 10);
+                }
+            }
+            if (!parsed_ok) continue;
+            while (*p == ' ' || *p == '\t') p++;
+            size_t flen = strlen(p);
+            while (flen > 0 && (p[flen - 1] == '\n' || p[flen - 1] == '\r')) p[--flen] = '\0';
+            if (flen == 0) continue;
+            if (entry_size > MAX_ZIP_BYTES - total_uncomp) {
+                zip_ok = false;
+                snprintf(msg, sizeof(msg), "Refusing archive exceeding uncompressed size limit.");
+                break;
+            }
+            total_uncomp += entry_size;
+            if (p[0] == '/' || p[0] == '\\' || strchr(p, '\\') != NULL) {
+                zip_ok = false;
+                snprintf(msg, sizeof(msg), "Refusing archive containing unsafe path.");
+                break;
+            }
+            // Reject any ".." path component.
+            const char *seg = p;
+            while (*seg) {
+                if (seg[0] == '.' && seg[1] == '.' && (seg[2] == '/' || seg[2] == '\0')) {
+                    zip_ok = false;
+                    snprintf(msg, sizeof(msg), "Refusing archive containing path traversal.");
+                    break;
+                }
+                const char *sl = strchr(seg, '/');
+                if (!sl) break;
+                seg = sl + 1;
+            }
+            if (!zip_ok) break;
+        }
+        fclose(lf);
+        unlink(list_path);
+        if (!zip_ok) {
+            dl_finish(3, msg);
+            goto cleanup;
+        }
         // CT2 zip: extract, locate checkpoint dir, rename it into place.
         snprintf(tmp_dir, sizeof(tmp_dir), "%s/.deng-unzip-XXXXXX", job->parent);
         if (!mkdtemp(tmp_dir)) {
@@ -1358,9 +1508,6 @@ int32_t deng_download_start(
     const uint8_t *dest_ptr, size_t dest_len,
     int32_t kind
 ) {
-    int32_t cur = atomic_load_explicit(&g_dl_state, memory_order_acquire);
-    if (cur == 1) return 1; // one download at a time
-
     if (url_len == 0 || url_len >= 2048 || dest_len == 0 || dest_len >= 3800) {
         return -1;
     }
@@ -1378,6 +1525,11 @@ int32_t deng_download_start(
     *slash = '\0';
 
     pthread_mutex_lock(&g_dl_mu);
+    if (atomic_load_explicit(&g_dl_state, memory_order_acquire) == 1) {
+        pthread_mutex_unlock(&g_dl_mu);
+        free(job);
+        return 1; // one download at a time
+    }
     g_dl_message[0] = '\0';
     g_dl_message_len = 0;
     atomic_store_explicit(&g_dl_state, 1, memory_order_release);

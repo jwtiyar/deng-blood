@@ -322,10 +322,40 @@ def main() -> int:
             emit({"event": "error", "message": f"Unknown command: {cmd}"})
             continue
 
-        pcm_path = Path(req.get("pcm_path", ""))
+        pcm_raw = str(req.get("pcm_path", ""))
         hotwords = DEFAULT_HOTWORDS if req.get("hotwords") else None
         try:
-            raw_bytes = pcm_path.read_bytes()
+            pcm_path = Path(pcm_raw)
+            if (
+                not pcm_path.is_absolute()
+                or ".." in pcm_path.parts
+                or not pcm_path.name.startswith("deng-pcm-")
+                or not pcm_path.name.endswith(".f32")
+            ):
+                raise RuntimeError("Invalid PCM temp path")
+            allowed_roots = [Path(tempfile.gettempdir()).resolve()]
+            xdg_rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+            if xdg_rt:
+                allowed_roots.append(Path(xdg_rt).resolve())
+            parent_resolved = pcm_path.parent.resolve()
+            if parent_resolved not in allowed_roots:
+                raise RuntimeError("PCM temp path outside allowed runtime directory")
+            pfd = os.open(str(pcm_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                max_pcm_bytes = 480000 * 4
+                chunks: list[bytes] = []
+                total_read = 0
+                while True:
+                    piece = os.read(pfd, 65536)
+                    if not piece:
+                        break
+                    total_read += len(piece)
+                    if total_read > max_pcm_bytes:
+                        raise RuntimeError("PCM temp file exceeds maximum duration")
+                    chunks.append(piece)
+                raw_bytes = b"".join(chunks)
+            finally:
+                os.close(pfd)
             audio = np.frombuffer(raw_bytes, dtype="<f4")
             started = time.process_time()
             if is_tinyasr:
@@ -335,7 +365,7 @@ def main() -> int:
                 wav_path = Path(wav_name)
                 try:
                     write_pcm16_wav(wav_path, audio, sample_rate=16000)
-                    cmd = [
+                    argv = [
                         str(tinyasr_cli),
                         "--model",
                         str(tzf_path),
@@ -344,10 +374,10 @@ def main() -> int:
                     ]
                     vad_path = find_silero_vad(tzf_path)
                     if vad_path is not None:
-                        cmd.extend(["--vad", str(vad_path)])
-                    cmd.append(str(wav_path))
+                        argv.extend(["--vad", str(vad_path)])
+                    argv.append(str(wav_path))
                     proc = subprocess.run(
-                        cmd,
+                        argv,
                         check=False,
                         capture_output=True,
                         text=True,

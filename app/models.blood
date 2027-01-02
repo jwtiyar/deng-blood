@@ -171,19 +171,6 @@ pub fn validate_tzf_header(path: str) -> bool needs { NativeC } {
     validate_tzf_header_fast(path)
 }
 
-priv fn read_u32_le(b: [u8], off: u64) -> u32 {
-    b[off].to_u32()
-        | (b[off + 1].to_u32() << 8)
-        | (b[off + 2].to_u32() << 16)
-        | (b[off + 3].to_u32() << 24)
-}
-
-priv fn read_u64_le(b: [u8], off: u64) -> u64 {
-    let lo = read_u32_le(b, off).to_u64()
-    let hi = read_u32_le(b, off + 4).to_u64()
-    lo | (hi << 32)
-}
-
 pub fn validate_gguf_header(path: str) -> bool needs { NativeC } {
     if !ends_with_gguf(path) { return false }
     validate_gguf_header_fast(path)
