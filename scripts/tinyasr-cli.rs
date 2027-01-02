@@ -7,8 +7,40 @@ use std::process::ExitCode;
 
 const MAX_WAV_BYTES: u64 = 64 * 1024 * 1024;
 
+fn open_wav_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+        ))]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+        ))]
+        opts.custom_flags(O_NONBLOCK);
+    }
+    opts.open(path)
+}
+
 fn read_wav_16k_mono_f32(path: &Path) -> Result<Vec<f32>, String> {
-    let file = std::fs::File::open(path)
+    let file = open_wav_file(path)
         .map_err(|e| format!("failed to open WAV {}: {e}", path.display()))?;
     let meta = file
         .metadata()
