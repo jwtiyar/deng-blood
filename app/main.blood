@@ -163,6 +163,27 @@ priv fn make_demo_state(kind: str) -> DengState {
         }
         s.edit_field.set("دەباشە بڕۆ برا")
         s
+    } else if kind == "models" {
+        let list: Vec<ModelEntry> = []
+        for i in 0..8u64 {
+            let fmt = if i % 3u64 == 0u64 { ModelFormat.Ct2 } else if i % 3u64 == 1u64 { ModelFormat.TinyAsr } else { ModelFormat.Gguf }
+            let name = if fmt is .TinyAsr { "tinyasr-demo-${i}" } else if fmt is .Ct2 { "ct2-demo-${i}" } else { "gguf-demo-${i}" }
+            list.push(ModelEntry {
+                name: name
+                path: "/demo/models/${name}"
+                format: fmt
+                managed: i % 2u64 == 0u64
+            })
+        }
+        let s = DengState {
+            phase: .Idle
+            model_name: "ct2-demo-6"
+            notice: "Ready"
+        }
+        s.models_open = true
+        s.active_model_path = list[6].path.clone()
+        s.models_list = list
+        s
     } else {
         DengState {
             phase: .Idle

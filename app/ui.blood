@@ -891,7 +891,7 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
     let del_st = action_btn_style(mut v, true, false, true)
 
     v.col("models_overlay", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center, style: backdrop_st }) { mut v =>
-        v.col("models_card", ui.Box { w: .Fixed { pt: 620.0 }, h: .Hug, gap: 10.0, style: panel_st }) { mut v =>
+        v.col("models_card", ui.Box { w: .Fixed { pt: 620.0 }, max_w: v.vw - 48.0, h: .Hug, max_h: v.vh - 48.0, gap: 10.0, style: panel_st }) { mut v =>
             v.row("mod_head", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                 v.text("mod_title", "MODELS (CT2 / GGUF / TINYASR)", lbl_st)
                 v.button_box("mod_close", "Esc", .Hug, .Hug, close_st, .CloseModels)
@@ -903,63 +903,65 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
                 .Hug,
                 body_st,
             )
-            v.col("mod_list", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
-                if s.models_list.is_empty() {
-                    v.text("mod_empty", "No models found.", body_st)
-                }
-                for i in 0..s.models_list.len() {
-                    let entry = s.models_list[i]
-                    let is_active = entry.path == s.active_model_path
-                    let fmt_tag = match entry.format {
-                        .Gguf => "GGUF"
-                        .TinyAsr => "TINYASR"
-                        .Ct2 => "CT2"
+            v.scroll("mod_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("mod_list", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                    if s.models_list.is_empty() {
+                        v.text("mod_empty", "No models found.", body_st)
                     }
-                    let src_tag = if entry.managed { "imported" } else { "workspace" }
-                    v.col("mod_row_${i}", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: row_st }) { mut v =>
-                        v.row("mod_main_${i}", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                            v.row("mod_info_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
-                                v.text("mod_name_${i}", entry.name, name_st)
-                                v.text("mod_fmt_${i}", "[${fmt_tag} · ${src_tag}]", badge_st)
-                                if is_active {
-                                    v.text("mod_act_${i}", "ACTIVE", active_st)
+                    for i in 0..s.models_list.len() {
+                        let entry = s.models_list[i]
+                        let is_active = entry.path == s.active_model_path
+                        let fmt_tag = match entry.format {
+                            .Gguf => "GGUF"
+                            .TinyAsr => "TINYASR"
+                            .Ct2 => "CT2"
+                        }
+                        let src_tag = if entry.managed { "imported" } else { "workspace" }
+                        v.col("mod_row_${i}", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: row_st }) { mut v =>
+                            v.row("mod_main_${i}", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                                v.row("mod_info_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+                                    v.text("mod_name_${i}", entry.name, name_st)
+                                    v.text("mod_fmt_${i}", "[${fmt_tag} · ${src_tag}]", badge_st)
+                                    if is_active {
+                                        v.text("mod_act_${i}", "ACTIVE", active_st)
+                                    }
                                 }
-                            }
-                            v.row("mod_acts_${i}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: ui.Align.Center }) { mut v =>
-                                if !is_active {
-                                    v.button_box("mod_use_${i}", "Use", .Hug, .Fixed { pt: 28.0 }, use_st, .ModelsUse { path: entry.path.clone() })
-                                    if entry.managed {
-                                        v.button_box("mod_del_${i}", "Delete", .Hug, .Fixed { pt: 28.0 }, del_st, .ModelsDelete { path: entry.path.clone() })
+                                v.row("mod_acts_${i}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: ui.Align.Center }) { mut v =>
+                                    if !is_active {
+                                        v.button_box("mod_use_${i}", "Use", .Hug, .Fixed { pt: 28.0 }, use_st, .ModelsUse { path: entry.path.clone() })
+                                        if entry.managed {
+                                            v.button_box("mod_del_${i}", "Delete", .Hug, .Fixed { pt: 28.0 }, del_st, .ModelsDelete { path: entry.path.clone() })
+                                        }
                                     }
                                 }
                             }
-                        }
-                        let desc = describe_model_entry(entry)
-                        if !desc.is_empty() {
-                            v.text_box("mod_desc_${i}", desc, .Fill, .Hug, desc_st)
+                            let desc = describe_model_entry(entry)
+                            if !desc.is_empty() {
+                                v.text_box("mod_desc_${i}", desc, .Fill, .Hug, desc_st)
+                            }
                         }
                     }
                 }
-            }
-            v.text("mod_dl_head", "AVAILABLE TO DOWNLOAD", lbl_st)
-            let catalog = model_catalog()
-            for j in 0..catalog.len() {
-                let preset = catalog[j]
-                let installed = preset_in_list(preset, s.models_list)
-                let dl_st = action_btn_style(mut v, !s.models_downloading, true, false)
-                v.col("mod_dl_row_${j}", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: row_st }) { mut v =>
-                    v.row("mod_dl_main_${j}", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                        v.row("mod_dl_info_${j}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
-                            v.text("mod_dl_name_${j}", preset.name, name_st)
-                            v.text("mod_dl_fmt_${j}", "[${preset.format_tag} · ${preset.size_label}]", badge_st)
+                v.text("mod_dl_head", "AVAILABLE TO DOWNLOAD", lbl_st)
+                let catalog = model_catalog()
+                for j in 0..catalog.len() {
+                    let preset = catalog[j]
+                    let installed = preset_in_list(preset, s.models_list)
+                    let dl_st = action_btn_style(mut v, !s.models_downloading, true, false)
+                    v.col("mod_dl_row_${j}", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: row_st }) { mut v =>
+                        v.row("mod_dl_main_${j}", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                            v.row("mod_dl_info_${j}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+                                v.text("mod_dl_name_${j}", preset.name, name_st)
+                                v.text("mod_dl_fmt_${j}", "[${preset.format_tag} · ${preset.size_label}]", badge_st)
+                            }
+                            if installed {
+                                v.text("mod_dl_installed_${j}", "INSTALLED", active_st)
+                            } else {
+                                v.button_box("mod_dl_btn_${j}", "Download", .Hug, .Fixed { pt: 28.0 }, dl_st, .ModelsDownload { id: preset.id.clone() })
+                            }
                         }
-                        if installed {
-                            v.text("mod_dl_installed_${j}", "INSTALLED", active_st)
-                        } else {
-                            v.button_box("mod_dl_btn_${j}", "Download", .Hug, .Fixed { pt: 28.0 }, dl_st, .ModelsDownload { id: preset.id.clone() })
-                        }
+                        v.text_box("mod_dl_desc_${j}", preset.description, .Fill, .Hug, desc_st)
                     }
-                    v.text_box("mod_dl_desc_${j}", preset.description, .Fill, .Hug, desc_st)
                 }
             }
             v.row("mod_import_row", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
@@ -1035,47 +1037,49 @@ priv fn draw_settings_overlay(s: DengState, mut v: ui.View<Msg>) {
     let pri_st = action_btn_style(mut v, true, true, false)
 
     v.col("settings_overlay", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center, style: backdrop_st }) { mut v =>
-        v.col("settings_card", ui.Box { w: .Fixed { pt: 560.0 }, h: .Hug, gap: 10.0, style: panel_st }) { mut v =>
+        v.col("settings_card", ui.Box { w: .Fixed { pt: 560.0 }, max_w: v.vw - 48.0, h: .Hug, max_h: v.vh - 48.0, gap: 10.0, style: panel_st }) { mut v =>
             v.row("set_head", ui.Box { h: .Hug, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                 v.text("set_title", "SETTINGS", lbl_st)
                 v.button_box("set_close", "Esc", .Hug, .Hug, close_st, .CloseSettings)
             }
-            v.text("set_folder_lbl", "Sample clips folder", title_st)
-            v.text_box(
-                "set_folder_hint",
-                "Where Save Sample writes WAV clips, raw predictions, and corrected transcripts. Models stay in Deng's app data directory.",
-                .Fill,
-                .Hug,
-                body_st,
-            )
-            v.row("set_path_row", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
-                v.field(
-                    "set_path_input",
-                    s.default_data_dir,
-                    s.settings_path_input,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st },
-                ) { move text => Msg.SettingsPathInput { text } }
-                v.button_box("set_browse_btn", "Browse…", .Hug, .Fixed { pt: 36.0 }, sec_st, .SettingsBrowseFolder)
-            }
-            v.row("set_def_row", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                v.text_box("set_def_hint", "Default: ${s.default_data_dir}", .Fill, .Hug, dim_st)
-                v.button_box("set_reset_btn", "Reset", .Hug, .Fixed { pt: 28.0 }, sec_st, .SettingsResetDir)
-            }
-            v.col("set_share_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
-                v.row("set_share_head", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                    v.text("set_share_title", "Share saved samples for fine-tuning", title_st)
-                    v.row("set_share_badges", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: ui.Align.Center }) { mut v =>
-                        v.text_box("set_share_soon", "COMING SOON", .Hug, .Hug, pill_st)
-                        v.text_box("set_share_off", "OFF", .Hug, .Hug, pill_st)
-                    }
-                }
+            v.scroll("set_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.text("set_folder_lbl", "Sample clips folder", title_st)
                 v.text_box(
-                    "set_share_body",
-                    "Uploads are not active yet. When this option launches in a future update, it stays off by default. If you turn it on, saved clips (WAV, raw prediction, and your correction) will be uploaded to the Deng server to improve Sorani Kurdish transcription. If left off, everything stays strictly on this device.",
+                    "set_folder_hint",
+                    "Where Save Sample writes WAV clips, raw predictions, and corrected transcripts. Models stay in Deng's app data directory.",
                     .Fill,
                     .Hug,
                     body_st,
                 )
+                v.row("set_path_row", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+                    v.field(
+                        "set_path_input",
+                        s.default_data_dir,
+                        s.settings_path_input,
+                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_st },
+                    ) { move text => Msg.SettingsPathInput { text } }
+                    v.button_box("set_browse_btn", "Browse…", .Hug, .Fixed { pt: 36.0 }, sec_st, .SettingsBrowseFolder)
+                }
+                v.row("set_def_row", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                    v.text_box("set_def_hint", "Default: ${s.default_data_dir}", .Fill, .Hug, dim_st)
+                    v.button_box("set_reset_btn", "Reset", .Hug, .Fixed { pt: 28.0 }, sec_st, .SettingsResetDir)
+                }
+                v.col("set_share_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                    v.row("set_share_head", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                        v.text("set_share_title", "Share saved samples for fine-tuning", title_st)
+                        v.row("set_share_badges", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: ui.Align.Center }) { mut v =>
+                            v.text_box("set_share_soon", "COMING SOON", .Hug, .Hug, pill_st)
+                            v.text_box("set_share_off", "OFF", .Hug, .Hug, pill_st)
+                        }
+                    }
+                    v.text_box(
+                        "set_share_body",
+                        "Uploads are not active yet. When this option launches in a future update, it stays off by default. If you turn it on, saved clips (WAV, raw prediction, and your correction) will be uploaded to the Deng server to improve Sorani Kurdish transcription. If left off, everything stays strictly on this device.",
+                        .Fill,
+                        .Hug,
+                        body_st,
+                    )
+                }
             }
             if !s.settings_status.is_empty() {
                 v.text_box("set_status", s.settings_status, .Fill, .Hug, lbl_st)
@@ -1195,6 +1199,72 @@ test "draws idle Take Sheet and opens command palette headlessly" {
     s.settings_path_input = "/tmp/deng/my_data"
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
     assert s.settings_open
+}
+
+test "models overlay clamps card to viewport and keeps import row reachable" {
+    let s = DengState { phase: .Idle, model_name: "ct2-ckb", notice: "Ready" }
+    for i in 0..20u64 {
+        s.models_list.push(ModelEntry {
+            name: "tinyasr-${i}"
+            path: "/demo/models/tinyasr-${i}"
+            format: ModelFormat.TinyAsr
+            managed: i % 2u64 == 0u64
+        })
+    }
+    s.active_model_path = "/demo/models/tinyasr-6"
+    s.models_open = true
+    let w = ui.Scene.open<Msg>(128u64, 640.0, 520.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
+    let card = ui.key("root_stack").child("models_overlay").child("models_card")
+    let .Some(crect) = w.rect_of(card) else {
+        assert false
+        return
+    }
+    assert crect.w <= 592.0
+    assert crect.h <= 472.0
+    assert crect.y >= 0.0
+    assert crect.y + crect.h <= 520.0
+    let import_btn = card.child("mod_import_row").child("mod_import_btn")
+    let .Some(irect) = w.rect_of(import_btn) else {
+        assert false
+        return
+    }
+    assert irect.y + irect.h <= 520.0
+}
+
+test "models overlay fits a tiny 600x400 window without clipping" {
+    let s = DengState { phase: .Idle, model_name: "ct2-ckb", notice: "Ready" }
+    for i in 0..12u64 {
+        s.models_list.push(ModelEntry {
+            name: "tinyasr-${i}"
+            path: "/demo/models/tinyasr-${i}"
+            format: ModelFormat.TinyAsr
+            managed: i % 2u64 == 0u64
+        })
+    }
+    s.active_model_path = "/demo/models/tinyasr-4"
+    s.models_open = true
+    let w = ui.Scene.open<Msg>(128u64, 600.0, 400.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
+    let card = ui.key("root_stack").child("models_overlay").child("models_card")
+    let .Some(crect) = w.rect_of(card) else {
+        assert false
+        return
+    }
+    assert crect.w <= 552.0
+    assert crect.h <= 352.0
+    assert crect.x >= 0.0
+    assert crect.y >= 0.0
+    assert crect.x + crect.w <= 600.0
+    assert crect.y + crect.h <= 400.0
+    let import_btn = card.child("mod_import_row").child("mod_import_btn")
+    let .Some(irect) = w.rect_of(import_btn) else {
+        assert false
+        return
+    }
+    assert irect.y + irect.h <= 400.0
 }
 
 test "draws review Take Sheet with Sorani Kurdish text and diff" {
