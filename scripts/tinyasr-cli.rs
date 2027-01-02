@@ -1,13 +1,17 @@
 //! Minimal CLI wrapper around tinyasr's live Session engine for deng and deng-blood.
 //! Usage: tinyasr-cli --model <model.tzf> [--vad <silero_vad.onnx>] [--lang ku-Sorani] [--threads 4] <audio.wav>
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const MAX_WAV_BYTES: u64 = 64 * 1024 * 1024;
 
 fn read_wav_16k_mono_f32(path: &Path) -> Result<Vec<f32>, String> {
-    let meta = std::fs::metadata(path)
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to open WAV {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("failed to stat WAV {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("WAV path is not a regular file: {}", path.display()));
@@ -15,7 +19,13 @@ fn read_wav_16k_mono_f32(path: &Path) -> Result<Vec<f32>, String> {
     if meta.len() > MAX_WAV_BYTES {
         return Err(format!("WAV file exceeds {} byte limit", MAX_WAV_BYTES));
     }
-    let b = std::fs::read(path).map_err(|e| format!("failed to read WAV {}: {e}", path.display()))?;
+    let mut b = Vec::new();
+    file.take(MAX_WAV_BYTES + 1)
+        .read_to_end(&mut b)
+        .map_err(|e| format!("failed to read WAV {}: {e}", path.display()))?;
+    if b.len() as u64 > MAX_WAV_BYTES {
+        return Err(format!("WAV file exceeds {} byte limit", MAX_WAV_BYTES));
+    }
     if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return Err("expected RIFF/WAVE file".to_string());
     }
