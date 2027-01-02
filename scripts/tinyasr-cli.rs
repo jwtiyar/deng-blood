@@ -4,7 +4,17 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+const MAX_WAV_BYTES: u64 = 64 * 1024 * 1024;
+
 fn read_wav_16k_mono_f32(path: &Path) -> Result<Vec<f32>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to stat WAV {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("WAV path is not a regular file: {}", path.display()));
+    }
+    if meta.len() > MAX_WAV_BYTES {
+        return Err(format!("WAV file exceeds {} byte limit", MAX_WAV_BYTES));
+    }
     let b = std::fs::read(path).map_err(|e| format!("failed to read WAV {}: {e}", path.display()))?;
     if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return Err("expected RIFF/WAVE file".to_string());
