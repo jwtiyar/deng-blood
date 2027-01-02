@@ -1,11 +1,63 @@
 //! Minimal CLI wrapper around tinyasr's live Session engine for deng and deng-blood.
 //! Usage: tinyasr-cli --model <model.tzf> [--vad <silero_vad.onnx>] [--lang ku-Sorani] [--threads 4] <audio.wav>
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+const MAX_WAV_BYTES: u64 = 64 * 1024 * 1024;
+
+fn open_wav_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+        ))]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+        ))]
+        opts.custom_flags(O_NONBLOCK);
+    }
+    opts.open(path)
+}
+
 fn read_wav_16k_mono_f32(path: &Path) -> Result<Vec<f32>, String> {
-    let b = std::fs::read(path).map_err(|e| format!("failed to read WAV {}: {e}", path.display()))?;
+    let file = open_wav_file(path)
+        .map_err(|e| format!("failed to open WAV {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat WAV {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("WAV path is not a regular file: {}", path.display()));
+    }
+    if meta.len() > MAX_WAV_BYTES {
+        return Err(format!("WAV file exceeds {} byte limit", MAX_WAV_BYTES));
+    }
+    let mut b = Vec::new();
+    file.take(MAX_WAV_BYTES + 1)
+        .read_to_end(&mut b)
+        .map_err(|e| format!("failed to read WAV {}: {e}", path.display()))?;
+    if b.len() as u64 > MAX_WAV_BYTES {
+        return Err(format!("WAV file exceeds {} byte limit", MAX_WAV_BYTES));
+    }
     if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return Err("expected RIFF/WAVE file".to_string());
     }
