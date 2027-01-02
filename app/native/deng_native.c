@@ -1354,6 +1354,108 @@ static void *download_thread_main(void *arg) {
         have_tmp_out = false;
         dl_finish(2, job->dest);
     } else {
+        // CT2 zip: pre-validate archive members (symlinks, traversal, count, total size).
+        char list_path[4200];
+        snprintf(list_path, sizeof(list_path), "%s/.deng-ziplist-XXXXXX", job->parent);
+        int lfd = mkstemp(list_path);
+        if (lfd < 0) {
+            dl_finish(3, "Could not create a temp file to inspect the archive.");
+            goto cleanup;
+        }
+        close(lfd);
+        char *list_argv[] = { "unzip", "-Z", "-s", tmp_dl, NULL };
+        int lrc = run_child_cancelable(list_argv, list_path);
+        if (atomic_load_explicit(&g_dl_cancel, memory_order_relaxed)) {
+            unlink(list_path);
+            dl_finish(4, "Download cancelled.");
+            goto cleanup;
+        }
+        if (lrc != 0) {
+            unlink(list_path);
+            snprintf(msg, sizeof(msg), "Could not inspect archive (unzip exit %d).", lrc);
+            dl_finish(3, msg);
+            goto cleanup;
+        }
+        FILE *lf = fopen(list_path, "r");
+        if (!lf) {
+            unlink(list_path);
+            dl_finish(3, "Could not read archive listing.");
+            goto cleanup;
+        }
+        const uint64_t MAX_ZIP_MEMBERS = 1024;
+        const uint64_t MAX_ZIP_BYTES = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        uint64_t member_count = 0;
+        uint64_t total_uncomp = 0;
+        bool zip_ok = true;
+        char zline[4096];
+        while (fgets(zline, sizeof(zline), lf)) {
+            // Member lines start with a 10-char mode string (e.g. "-rw-r--r--", "lrwxrwxrwx", "drwxr-xr-x").
+            if (strlen(zline) < 20) continue;
+            char m0 = zline[0];
+            if (m0 != '-' && m0 != '?' && m0 != 'd' && m0 != 'l' && m0 != 'b' && m0 != 'c' && m0 != 'p' && m0 != 's') {
+                continue;
+            }
+            // Reject symlinks and special device/fifo/socket entries.
+            if (m0 == 'l' || m0 == 'b' || m0 == 'c' || m0 == 'p' || m0 == 's') {
+                zip_ok = false;
+                snprintf(msg, sizeof(msg), "Refusing archive containing symlink or special file.");
+                break;
+            }
+            member_count++;
+            if (member_count > MAX_ZIP_MEMBERS) {
+                zip_ok = false;
+                snprintf(msg, sizeof(msg), "Refusing archive with too many entries.");
+                break;
+            }
+            // Parse 8 whitespace-separated columns: mode ver os size type method date time <filename>
+            char *p = zline;
+            uint64_t entry_size = 0;
+            bool parsed_ok = true;
+            for (int col = 0; col < 8; col++) {
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p == '\0' || *p == '\n') { parsed_ok = false; break; }
+                char *tok_start = p;
+                while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
+                if (col == 3) {
+                    entry_size = strtoull(tok_start, NULL, 10);
+                }
+            }
+            if (!parsed_ok) continue;
+            while (*p == ' ' || *p == '\t') p++;
+            size_t flen = strlen(p);
+            while (flen > 0 && (p[flen - 1] == '\n' || p[flen - 1] == '\r')) p[--flen] = '\0';
+            if (flen == 0) continue;
+            if (entry_size > MAX_ZIP_BYTES - total_uncomp) {
+                zip_ok = false;
+                snprintf(msg, sizeof(msg), "Refusing archive exceeding uncompressed size limit.");
+                break;
+            }
+            total_uncomp += entry_size;
+            if (p[0] == '/' || p[0] == '\\' || strchr(p, '\\') != NULL) {
+                zip_ok = false;
+                snprintf(msg, sizeof(msg), "Refusing archive containing unsafe path.");
+                break;
+            }
+            // Reject any ".." path component.
+            const char *seg = p;
+            while (*seg) {
+                if (seg[0] == '.' && seg[1] == '.' && (seg[2] == '/' || seg[2] == '\0')) {
+                    zip_ok = false;
+                    snprintf(msg, sizeof(msg), "Refusing archive containing path traversal.");
+                    break;
+                }
+                const char *sl = strchr(seg, '/');
+                if (!sl) break;
+                seg = sl + 1;
+            }
+            if (!zip_ok) break;
+        }
+        fclose(lf);
+        unlink(list_path);
+        if (!zip_ok) {
+            dl_finish(3, msg);
+            goto cleanup;
+        }
         // CT2 zip: extract, locate checkpoint dir, rename it into place.
         snprintf(tmp_dir, sizeof(tmp_dir), "%s/.deng-unzip-XXXXXX", job->parent);
         if (!mkdtemp(tmp_dir)) {
