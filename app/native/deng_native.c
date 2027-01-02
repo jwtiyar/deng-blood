@@ -277,20 +277,26 @@ static void *play_worker(void *arg) {
     return NULL;
 }
 
+static pthread_mutex_t g_play_mu = PTHREAD_MUTEX_INITIALIZER;
+
 int32_t deng_audio_play_last(void) {
+    pthread_mutex_lock(&g_play_mu);
     deng_audio_stop_play();
     if (deng_audio_init() != 0) {
+        pthread_mutex_unlock(&g_play_mu);
         return -1;
     }
     pthread_mutex_lock(&g_audio_mu);
     uint64_t count = atomic_load_explicit(&g_sample_count, memory_order_acquire);
     if (count == 0 || atomic_load_explicit(&g_recording, memory_order_acquire)) {
         pthread_mutex_unlock(&g_audio_mu);
+        pthread_mutex_unlock(&g_play_mu);
         return -2;
     }
     float *copy = (float *)realloc(g_play_buf, count * sizeof(float));
     if (!copy) {
         pthread_mutex_unlock(&g_audio_mu);
+        pthread_mutex_unlock(&g_play_mu);
         return -3;
     }
     g_play_buf = copy;
@@ -301,10 +307,12 @@ int32_t deng_audio_play_last(void) {
     if (pthread_create(&g_play_thread, NULL, play_worker, NULL) != 0) {
         atomic_store_explicit(&g_playing, false, memory_order_release);
         pthread_mutex_unlock(&g_audio_mu);
+        pthread_mutex_unlock(&g_play_mu);
         return -4;
     }
     g_play_thread_alive = true;
     pthread_mutex_unlock(&g_audio_mu);
+    pthread_mutex_unlock(&g_play_mu);
     return 0;
 }
 
@@ -711,12 +719,30 @@ int32_t deng_asr_transcribe_last(int32_t hotwords_enabled) {
         return -4;
     }
 
-    char cmd[768];
+    char esc_tmpl[1024];
+    size_t ei = 0;
+    for (size_t i = 0; tmpl[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)tmpl[i];
+        if (c == '"' || c == '\\') {
+            if (ei + 2 >= sizeof(esc_tmpl)) { unlink(tmpl); return -5; }
+            esc_tmpl[ei++] = '\\';
+            esc_tmpl[ei++] = (char)c;
+        } else if (c < 0x20) {
+            if (ei + 6 >= sizeof(esc_tmpl)) { unlink(tmpl); return -5; }
+            ei += (size_t)snprintf(esc_tmpl + ei, sizeof(esc_tmpl) - ei, "\\u%04x", c);
+        } else {
+            if (ei + 1 >= sizeof(esc_tmpl)) { unlink(tmpl); return -5; }
+            esc_tmpl[ei++] = (char)c;
+        }
+    }
+    esc_tmpl[ei] = '\0';
+
+    char cmd[1280];
     int clen = snprintf(
         cmd,
         sizeof(cmd),
         "{\"cmd\":\"transcribe\",\"pcm_path\":\"%s\",\"hotwords\":%s}\n",
-        tmpl,
+        esc_tmpl,
         hotwords_enabled ? "true" : "false"
     );
     if (clen <= 0 || (size_t)clen >= sizeof(cmd)) {
@@ -867,7 +893,6 @@ int32_t deng_validate_gguf_header(const uint8_t *path_ptr, size_t path_len) {
 
 static pthread_mutex_t g_pick_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int32_t g_pick_state = 0; // 0=idle, 1=running, 2=ready, 3=cancelled/error
-static int32_t g_pick_dir_mode = 0;
 static char g_pick_path[4096];
 static size_t g_pick_len = 0;
 
@@ -978,7 +1003,6 @@ int32_t deng_pick_model_start(int32_t dir_mode) {
     job->dir_mode = dir_mode;
 
     pthread_mutex_lock(&g_pick_mu);
-    g_pick_dir_mode = dir_mode;
     g_pick_len = 0;
     atomic_store_explicit(&g_pick_state, 1, memory_order_release);
     pthread_mutex_unlock(&g_pick_mu);
@@ -1214,27 +1238,51 @@ static void *download_thread_main(void *arg) {
 
     // Ask the server for the size first so the UI can show a percentage.
     char head_path[4200];
-    snprintf(head_path, sizeof(head_path), "%s.head", tmp_dl);
-    char *head_argv[] = { "curl", "-fsIL", job->url, NULL };
-    int hrc = run_child(head_argv, head_path);
-    if (hrc == 0) {
-        FILE *hf = fopen(head_path, "r");
-        if (hf) {
-            char line[512];
-            long len = 0;
-            while (fgets(line, sizeof(line), hf)) {
-                if (starts_ci(line, "content-length:")) {
-                    long parsed = strtol(line + 15, NULL, 10);
-                    if (parsed > 0) len = parsed;
+    snprintf(head_path, sizeof(head_path), "%s/.deng-head-XXXXXX", job->parent);
+    int hfd = mkstemp(head_path);
+    if (hfd >= 0) {
+        close(hfd);
+        char *head_argv[] = {
+            "curl", "-fsIL",
+            "--proto", "=https",
+            "--proto-redir", "=https",
+            "--max-redirs", "5",
+            "--connect-timeout", "15",
+            "--max-time", "30",
+            job->url,
+            NULL,
+        };
+        int hrc = run_child(head_argv, head_path);
+        if (hrc == 0) {
+            FILE *hf = fopen(head_path, "r");
+            if (hf) {
+                char line[512];
+                long len = 0;
+                while (fgets(line, sizeof(line), hf)) {
+                    if (starts_ci(line, "content-length:")) {
+                        long parsed = strtol(line + 15, NULL, 10);
+                        if (parsed > 0) len = parsed;
+                    }
                 }
+                fclose(hf);
+                if (len > 0) atomic_store_explicit(&g_dl_total, len, memory_order_relaxed);
             }
-            fclose(hf);
-            if (len > 0) atomic_store_explicit(&g_dl_total, len, memory_order_relaxed);
         }
+        unlink(head_path);
     }
-    unlink(head_path);
 
-    char *curl_argv[] = { "curl", "-fsSL", job->url, "-o", tmp_dl, NULL };
+    char *curl_argv[] = {
+        "curl", "-fsSL",
+        "--proto", "=https",
+        "--proto-redir", "=https",
+        "--max-redirs", "5",
+        "--connect-timeout", "15",
+        "--max-time", "600",
+        "--max-filesize", "1073741824",
+        job->url,
+        "-o", tmp_dl,
+        NULL,
+    };
     int rc = run_child_cancelable(curl_argv, NULL);
     pthread_mutex_lock(&g_dl_mu);
     g_dl_tmp[0] = '\0';
@@ -1253,7 +1301,7 @@ static void *download_thread_main(void *arg) {
         // TinyASR: gunzip when the payload is gzip, validate, then rename.
         uint8_t magic[2] = { 0, 0 };
         size_t got = 0;
-        int tfd = open(tmp_dl, O_RDONLY);
+        int tfd = open(tmp_dl, O_RDONLY | O_NOFOLLOW);
         if (tfd >= 0) {
             while (got < sizeof(magic)) {
                 ssize_t r = read(tfd, magic + got, sizeof(magic) - got);
@@ -1358,9 +1406,6 @@ int32_t deng_download_start(
     const uint8_t *dest_ptr, size_t dest_len,
     int32_t kind
 ) {
-    int32_t cur = atomic_load_explicit(&g_dl_state, memory_order_acquire);
-    if (cur == 1) return 1; // one download at a time
-
     if (url_len == 0 || url_len >= 2048 || dest_len == 0 || dest_len >= 3800) {
         return -1;
     }
@@ -1378,6 +1423,11 @@ int32_t deng_download_start(
     *slash = '\0';
 
     pthread_mutex_lock(&g_dl_mu);
+    if (atomic_load_explicit(&g_dl_state, memory_order_acquire) == 1) {
+        pthread_mutex_unlock(&g_dl_mu);
+        free(job);
+        return 1; // one download at a time
+    }
     g_dl_message[0] = '\0';
     g_dl_message_len = 0;
     atomic_store_explicit(&g_dl_state, 1, memory_order_release);

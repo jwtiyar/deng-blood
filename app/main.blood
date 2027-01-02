@@ -534,6 +534,10 @@ priv fn run_desktop(opts: CliOpts, project_root: str) -> u8 needs { NativeC, Aud
                                         std.path.join(host.app.models_dir, "tinyasr-ku")
                                     }
                                     let mk = try std.sys.Fs.make_dir_all(parent)
+                                    if mk is .Err(e) {
+                                        host.app.models_status = "Could not create models folder: ${e}"
+                                        continue
+                                    }
                                     let dest = if preset.format_tag == "CT2" {
                                         std.path.join(parent, preset.id)
                                     } else {

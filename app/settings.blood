@@ -57,6 +57,9 @@ pub fn validate_sample_dir(raw: str) -> str needs { std.sys.Fs } fails { Setting
 }
 
 pub fn save_sample_dir_setting(config_dir: str, sample_dir: str) needs { std.sys.Fs } fails { SettingsError } {
+    if sample_dir.contains("\n") || sample_dir.contains("\r") {
+        fail SettingsError.Invalid { detail: "Sample folder path must not contain newlines." }
+    }
     let mk = try std.sys.Fs.make_dir_all(config_dir)
     if mk is .Err(e) {
         fail SettingsError.Io { detail: "Cannot create config folder: ${e}" }
