@@ -889,6 +889,17 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
     let use_st = action_btn_style(mut v, true, false, false)
     let import_st = action_btn_style(mut v, true, true, false)
     let del_st = action_btn_style(mut v, true, false, true)
+    let pb_track_st = v.style(ui.Style {
+        bg: .Some(c_card())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 4.0
+    })
+    let pb_fill_st = v.style(ui.Style {
+        bg: .Some(c_amber())
+        radius: 3.0
+    })
+    let pct_st = v.style(ui.Style { color: .Some(c_muted()), font: f_mono(10.0) })
 
     v.col("models_overlay", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center, style: backdrop_st }) { mut v =>
         v.col("models_card", ui.Box { w: .Fixed { pt: 620.0 }, max_w: v.vw - 48.0, h: .Hug, max_h: v.vh - 48.0, gap: 10.0, style: panel_st }) { mut v =>
@@ -929,7 +940,9 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
                                 v.row("mod_acts_${i}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: ui.Align.Center }) { mut v =>
                                     if !is_active {
                                         v.button_box("mod_use_${i}", "Use", .Hug, .Fixed { pt: 28.0 }, use_st, .ModelsUse { path: entry.path.clone() })
-                                        if entry.managed {
+                                        // Anything inside Deng's models folder is deletable:
+                                        // imported models and downloaded presets alike.
+                                        if can_delete_model(entry.path, s.models_dir) {
                                             v.button_box("mod_del_${i}", "Delete", .Hug, .Fixed { pt: 28.0 }, del_st, .ModelsDelete { path: entry.path.clone() })
                                         }
                                     }
@@ -962,6 +975,20 @@ priv fn draw_models_overlay(s: DengState, mut v: ui.View<Msg>) {
                         }
                         v.text_box("mod_dl_desc_${j}", preset.description, .Fill, .Hug, desc_st)
                     }
+                }
+            }
+            if s.models_downloading {
+                v.row("mod_dl_progress_row", ui.Box { h: .Hug, gap: 10.0, align: ui.Align.Center }) { mut v =>
+                    v.row("mod_pb_track", ui.Box { w: .Fill, h: .Fixed { pt: 8.0 }, style: pb_track_st }) { mut v =>
+                        let shown = if s.models_dl_percent < 0 { 0i32 } else { s.models_dl_percent }
+                        let fill_pt = 430.0 * (shown.to_f32()) / 100.0
+                        if fill_pt >= 2.0 {
+                            v.rect("mod_pb_fill", ui.Box { w: .Fixed { pt: fill_pt }, h: .Fill, style: pb_fill_st })
+                        }
+                    }
+                    let pct_label = if s.models_dl_percent < 0 { "…" } else { "${s.models_dl_percent}%" }
+                    v.text_box("mod_pb_pct", pct_label, .Hug, .Hug, pct_st)
+                    v.button_box("mod_cancel_btn", "Cancel", .Hug, .Fixed { pt: 28.0 }, del_st, .ModelsDownloadCancel)
                 }
             }
             v.row("mod_import_row", ui.Box { h: .Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
@@ -1267,6 +1294,40 @@ test "models overlay fits a tiny 600x400 window without clipping" {
     assert irect.y + irect.h <= 400.0
 }
 
+test "models overlay offers Delete for downloaded presets, not workspace models" {
+    let s = DengState { phase: .Idle, model_name: "ku", notice: "Ready" }
+    s.models_dir = "/data/models"
+    s.models_list.push(ModelEntry {
+        name: "ku"
+        path: "/data/models/tinyasr-ku/ku.tzf"
+        format: ModelFormat.TinyAsr
+        managed: false
+    })
+    s.models_list.push(ModelEntry {
+        name: "ct2-ckb"
+        path: "/workspace/kurdish-asr/ct2-ckb"
+        format: ModelFormat.Ct2
+        managed: false
+    })
+    s.models_open = true
+    let w = ui.Scene.open<Msg>(128u64, 640.0, 520.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_deng)
+    let card = ui.key("root_stack").child("models_overlay").child("models_card")
+    let list = card.child("mod_scroll").child("mod_list")
+    let preset_row = list.child("mod_row_0").child("mod_main_0").child("mod_acts_0")
+    let ws_row = list.child("mod_row_1").child("mod_main_1").child("mod_acts_1")
+    // Downloaded preset inside the models folder: Use and Delete both render.
+    let .Some(use_r) = w.rect_of(preset_row.child("mod_use_0")) else { assert false; return }
+    assert use_r.w > 0.0
+    let .Some(del_r) = w.rect_of(preset_row.child("mod_del_0")) else { assert false; return }
+    assert del_r.w > 0.0
+    // Workspace model outside the models folder: Use only, never Delete.
+    let .Some(ws_use_r) = w.rect_of(ws_row.child("mod_use_1")) else { assert false; return }
+    assert ws_use_r.w > 0.0
+    assert w.rect_of(ws_row.child("mod_del_1")) is .None
+}
+
 test "draws review Take Sheet with Sorani Kurdish text and diff" {
     let s = DengState {
         phase: .Review
@@ -1303,7 +1364,51 @@ priv fn spy_on(mut spy: RecordSpy, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui
     move cmds
 }
 
-test "Ctrl+Shift+Space primary modifier dispatches RecordToggle" {
+
+priv struct DownloadSpy {
+    state: DengState
+    cancels: u64 = 0
+}
+
+priv fn download_spy_draw(spy: DownloadSpy, mut v: ui.View<Msg>) {
+    draw_deng(spy.state, mut v)
+}
+
+priv fn download_spy_on(mut spy: DownloadSpy, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .ModelsDownloadCancel {
+        spy.cancels += 1
+    }
+    move cmds
+}
+
+test "models overlay shows progress bar and dispatches Cancel while downloading" {
+    let s = DengState { phase: .Idle, model_name: "ct2-ckb", notice: "Ready" }
+    s.models_open = true
+    s.models_downloading = true
+    s.models_dl_name = "TinyASR ku"
+    s.models_dl_percent = 60
+    let spy = DownloadSpy { state: s }
+    let w = ui.Scene.open<Msg>(128u64, 1040.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(spy, mut sh, ui.OutlineText {}, download_spy_draw)
+    let cancel_id = ui.key("root_stack").child("models_overlay").child("models_card").child("mod_dl_progress_row").child("mod_cancel_btn")
+    let .Some(rect) = w.rect_of(cancel_id) else {
+        assert false
+        return
+    }
+    assert rect.w > 10.0
+    let fill_id = ui.key("root_stack").child("models_overlay").child("models_card").child("mod_dl_progress_row").child("mod_pb_track").child("mod_pb_fill")
+    let .Some(frect) = w.rect_of(fill_id) else {
+        assert false
+        return
+    }
+    assert frect.w > 200.0
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    w.input_with(mut spy, .Down { x: cx, y: cy }, download_spy_draw, download_spy_on)
+    w.input_with(mut spy, .Up { x: cx, y: cy }, download_spy_draw, download_spy_on)
+    assert spy.cancels == 1
+}test "Ctrl+Shift+Space primary modifier dispatches RecordToggle" {
     let spy = RecordSpy { state: DengState { phase: .Idle, model_name: "ct2-ckb", notice: "Ready" } }
     let w = ui.Scene.open<Msg>(128u64, 1040.0, 760.0)
     let sh = ui.FakeShell {}

@@ -2,6 +2,7 @@
 // and a persistent local stdio pipe to worker/asr_worker.py (zero HTTP).
 #define _POSIX_C_SOURCE 200809L
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1029,9 +1030,13 @@ int64_t deng_pick_model_path(int32_t dir_mode, uint8_t *out, size_t cap) {
 // kind 1: download a CT2 .zip, extract, locate the checkpoint dir, rename it to dest.
 
 static pthread_mutex_t g_dl_mu = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic int32_t g_dl_state = 0; // 0=idle, 1=running, 2=done, 3=error
+static _Atomic int32_t g_dl_state = 0; // 0=idle, 1=running, 2=done, 3=error, 4=cancelled
 static char g_dl_message[4096];
 static size_t g_dl_message_len = 0;
+static pid_t g_dl_child = -1;       // curl pid while downloading (guarded by g_dl_mu)
+static _Atomic int g_dl_cancel = 0;  // set by deng_download_cancel(), watched by the thread
+static char g_dl_tmp[4200] = "";     // in-flight temp file, polled for byte progress (g_dl_mu)
+static _Atomic long g_dl_total = 0;  // Content-Length of the download, 0 when unknown
 
 struct DlJob {
     char url[2048];
@@ -1071,6 +1076,45 @@ static int run_child(char *const argv[], const char *stdout_path) {
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+}
+
+// Like run_child, but records the pid so deng_download_cancel() can kill the
+// child mid-download.
+static int run_child_cancelable(char *const argv[], const char *stdout_path) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (stdout_path) {
+            int fd = open(stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd < 0) _exit(127);
+            dup2(fd, STDOUT_FILENO);
+            close(fd);
+        }
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    pthread_mutex_lock(&g_dl_mu);
+    g_dl_child = pid;
+    pthread_mutex_unlock(&g_dl_mu);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    pthread_mutex_lock(&g_dl_mu);
+    g_dl_child = -1;
+    pthread_mutex_unlock(&g_dl_mu);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+}
+
+// Case-insensitive "s starts with prefix" for header sniffing.
+static int starts_ci(const char *s, const char *prefix) {
+    for (size_t i = 0; prefix[i]; i++) {
+        if (tolower((unsigned char)s[i]) != tolower((unsigned char)prefix[i])) return 0;
+    }
+    return 1;
 }
 
 static int remove_tree_c(const char *path) {
@@ -1162,8 +1206,43 @@ static void *download_thread_main(void *arg) {
     close(fd);
     have_tmp_dl = true;
 
+    atomic_store_explicit(&g_dl_cancel, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_dl_total, 0, memory_order_relaxed);
+    pthread_mutex_lock(&g_dl_mu);
+    snprintf(g_dl_tmp, sizeof(g_dl_tmp), "%s", tmp_dl);
+    pthread_mutex_unlock(&g_dl_mu);
+
+    // Ask the server for the size first so the UI can show a percentage.
+    char head_path[4200];
+    snprintf(head_path, sizeof(head_path), "%s.head", tmp_dl);
+    char *head_argv[] = { "curl", "-fsIL", job->url, NULL };
+    int hrc = run_child(head_argv, head_path);
+    if (hrc == 0) {
+        FILE *hf = fopen(head_path, "r");
+        if (hf) {
+            char line[512];
+            long len = 0;
+            while (fgets(line, sizeof(line), hf)) {
+                if (starts_ci(line, "content-length:")) {
+                    long parsed = strtol(line + 15, NULL, 10);
+                    if (parsed > 0) len = parsed;
+                }
+            }
+            fclose(hf);
+            if (len > 0) atomic_store_explicit(&g_dl_total, len, memory_order_relaxed);
+        }
+    }
+    unlink(head_path);
+
     char *curl_argv[] = { "curl", "-fsSL", job->url, "-o", tmp_dl, NULL };
-    int rc = run_child(curl_argv, NULL);
+    int rc = run_child_cancelable(curl_argv, NULL);
+    pthread_mutex_lock(&g_dl_mu);
+    g_dl_tmp[0] = '\0';
+    pthread_mutex_unlock(&g_dl_mu);
+    if (atomic_load_explicit(&g_dl_cancel, memory_order_relaxed)) {
+        dl_finish(4, "Download cancelled.");
+        goto cleanup;
+    }
     if (rc != 0) {
         snprintf(msg, sizeof(msg), "Download failed (curl exit %d). Check your connection.", rc);
         dl_finish(3, msg);
@@ -1194,7 +1273,11 @@ static void *download_thread_main(void *arg) {
             close(ofd);
             have_tmp_out = true;
             char *gzip_argv[] = { "gzip", "-dc", tmp_dl, NULL };
-            int grc = run_child(gzip_argv, tmp_out);
+            int grc = run_child_cancelable(gzip_argv, tmp_out);
+            if (atomic_load_explicit(&g_dl_cancel, memory_order_relaxed)) {
+                dl_finish(4, "Download cancelled.");
+                goto cleanup;
+            }
             if (grc != 0) {
                 snprintf(msg, sizeof(msg), "Unpacking failed (gzip exit %d).", grc);
                 dl_finish(3, msg);
@@ -1208,6 +1291,11 @@ static void *download_thread_main(void *arg) {
         }
         if (!tzf_path_ok(candidate)) {
             dl_finish(3, "Downloaded file is not a valid TinyASR model.");
+            goto cleanup;
+        }
+        // Last cooperative checkpoint before committing the install rename.
+        if (atomic_load_explicit(&g_dl_cancel, memory_order_relaxed)) {
+            dl_finish(4, "Download cancelled.");
             goto cleanup;
         }
         if (rename(candidate, job->dest) != 0) {
@@ -1226,7 +1314,11 @@ static void *download_thread_main(void *arg) {
         }
         have_tmp_dir = true;
         char *unzip_argv[] = { "unzip", "-o", tmp_dl, "-d", tmp_dir, NULL };
-        int urc = run_child(unzip_argv, "/dev/null");
+        int urc = run_child_cancelable(unzip_argv, "/dev/null");
+        if (atomic_load_explicit(&g_dl_cancel, memory_order_relaxed)) {
+            dl_finish(4, "Download cancelled.");
+            goto cleanup;
+        }
         if (urc != 0) {
             snprintf(msg, sizeof(msg), "Extraction failed (unzip exit %d). Is unzip installed?", urc);
             dl_finish(3, msg);
@@ -1234,6 +1326,11 @@ static void *download_thread_main(void *arg) {
         }
         if (!locate_ckpt_dir(tmp_dir, src_dir, sizeof(src_dir))) {
             dl_finish(3, "Model archive did not contain a CTranslate2 checkpoint.");
+            goto cleanup;
+        }
+        // Last cooperative checkpoint before committing the install rename.
+        if (atomic_load_explicit(&g_dl_cancel, memory_order_relaxed)) {
+            dl_finish(4, "Download cancelled.");
             goto cleanup;
         }
         if (rename(src_dir, job->dest) != 0) {
@@ -1305,7 +1402,7 @@ int64_t deng_download_take(uint8_t *out, size_t cap) {
     pthread_mutex_lock(&g_dl_mu);
     int32_t st = atomic_load_explicit(&g_dl_state, memory_order_acquire);
     int64_t n = 0;
-    if (st == 2 || st == 3) {
+    if (st == 2 || st == 3 || st == 4) {
         n = (int64_t)(g_dl_message_len < cap ? g_dl_message_len : cap);
         memcpy(out, g_dl_message, (size_t)n);
     }
@@ -1314,4 +1411,31 @@ int64_t deng_download_take(uint8_t *out, size_t cap) {
     atomic_store_explicit(&g_dl_state, 0, memory_order_release);
     pthread_mutex_unlock(&g_dl_mu);
     return n;
+}
+
+int32_t deng_download_cancel(void) {
+    if (atomic_load_explicit(&g_dl_state, memory_order_acquire) != 1) return 0;
+    atomic_store_explicit(&g_dl_cancel, 1, memory_order_relaxed);
+    pthread_mutex_lock(&g_dl_mu);
+    pid_t pid = g_dl_child;
+    pthread_mutex_unlock(&g_dl_mu);
+    if (pid > 0) kill(pid, SIGTERM);
+    return 0;
+}
+
+int32_t deng_download_progress(void) {
+    if (atomic_load_explicit(&g_dl_state, memory_order_acquire) != 1) return -1;
+    pthread_mutex_lock(&g_dl_mu);
+    char path[4200];
+    snprintf(path, sizeof(path), "%s", g_dl_tmp);
+    pthread_mutex_unlock(&g_dl_mu);
+    if (path[0] == '\0') return -1;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    long total = atomic_load_explicit(&g_dl_total, memory_order_relaxed);
+    if (total <= 0) return -1;
+    long pct = (long)((double)st.st_size * 100.0 / (double)total);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    return (int32_t)pct;
 }
