@@ -167,6 +167,7 @@ if [[ -z "$APPIMAGETOOL" ]]; then
       mkdir -p "$ROOT/.cache"
       curl -fL --retry 3 -o "$APPIMAGETOOL" \
         "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+      echo "e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03  $APPIMAGETOOL" | sha256sum -c -
       chmod 755 "$APPIMAGETOOL"
     fi
   fi
